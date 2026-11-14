@@ -1,0 +1,1055 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>会話（PID {{ pid }}）</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600&display=swap" rel="stylesheet">
+    <style>
+        /* 一覧（index.html）と同じ色 */
+        :root {
+            --bg-color: #0b0f19;
+            --card-bg: #121824;
+            --accent-color: #3b82f6;
+            --text-color: #e2e8f0;
+            --muted-color: #94a3b8;
+            --btn-bg: #1e293b;
+            --btn-active: #334155;
+            --btn-border: #475569;
+            --warn: #f59e0b;
+            --danger: #ef4444;
+            --ok: #10b981;
+            /* 入力欄・スクロールバー等をブラウザに暗い色で描かせる */
+            color-scheme: dark;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+        html, body { height: 100%; }
+        body {
+            font-family: 'Outfit', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+            height: 100dvh;
+            overflow: hidden;
+        }
+        header {
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            padding: 8px 12px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+            flex: none;
+        }
+        header a.back { color: var(--accent-color); text-decoration: none; font-size: 0.85rem; white-space: nowrap; }
+        .title { flex: 1; min-width: 0; }
+        .title .name { font-size: 0.95rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .title .sub { font-size: 0.7rem; color: var(--muted-color); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .badge { font-size: 0.68rem; padding: 2px 6px; border-radius: 4px; background: var(--btn-bg); border: 1px solid var(--btn-border); white-space: nowrap; }
+        .badge.busy { color: #93c5fd; border-color: #3b82f6; }
+        .badge.idle { color: #6ee7b7; border-color: #10b981; }
+        .badge.waiting { color: #fecaca; border-color: var(--danger); background: rgba(239, 68, 68, 0.2); }
+        .badge.shell { color: #fde68a; border-color: var(--warn); }
+        .badge.gone { color: var(--muted-color); }
+
+        .layout { flex: 1; min-height: 0; display: flex; }
+        .conv-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+        .side {
+            width: 280px; flex: none; border-left: 1px solid rgba(255, 255, 255, 0.1);
+            padding: 12px; overflow-y: auto; font-size: 0.8rem;
+        }
+        .side-mobile { display: none; }
+        @media (max-width: 899px) {
+            .side { display: none; }
+            .side-mobile { display: block; flex: none; border-bottom: 1px solid rgba(255, 255, 255, 0.1); font-size: 0.8rem; }
+            .side-mobile summary { padding: 6px 12px; color: var(--muted-color); cursor: pointer; list-style: none; }
+            .side-mobile summary::-webkit-details-marker { display: none; }
+            .side-mobile .side-body { padding: 0 12px 10px; max-height: 45vh; overflow-y: auto; }
+        }
+        .side h3 { font-size: 0.72rem; color: var(--muted-color); font-weight: 600; margin: 10px 0 4px; }
+        .side h3:first-child { margin-top: 0; }
+        .side-body h3 { font-size: 0.72rem; color: var(--muted-color); font-weight: 600; margin: 8px 0 4px; }
+        .meter { height: 6px; background: var(--btn-bg); border-radius: 3px; overflow: hidden; margin: 3px 0; }
+        .meter > i { display: block; height: 100%; background: var(--accent-color); }
+        .meter.warn > i { background: var(--warn); }
+        .meter.danger > i { background: var(--danger); }
+        .muted { color: var(--muted-color); }
+        .side-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+
+        .conv { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 16px; overscroll-behavior: contain; }
+        .more .muted { font-size: 0.72rem; }
+        .conv-inner { max-width: 820px; margin: 0 auto; }
+        .more { text-align: center; margin: 4px 0 10px; }
+        .msg { margin: 0 0 12px; line-height: 1.55; font-size: 0.9rem; overflow-wrap: anywhere; }
+        .msg .who { font-size: 0.68rem; color: var(--muted-color); margin-bottom: 2px; }
+        .msg.user .body {
+            background: rgba(59, 130, 246, 0.16); border: 1px solid rgba(59, 130, 246, 0.35);
+            border-radius: 8px; padding: 8px 10px; white-space: pre-wrap;
+        }
+        .msg.assistant .text { white-space: pre-wrap; }
+        .msg.assistant .text + .text, .msg.assistant .tool + .text { margin-top: 6px; }
+        .notice { text-align: center; font-size: 0.72rem; color: var(--muted-color); margin: 6px 0 12px; overflow-wrap: anywhere; }
+        .tool {
+            margin: 4px 0; font-size: 0.78rem; border-left: 2px solid var(--btn-border);
+            padding: 2px 0 2px 8px; color: var(--muted-color);
+        }
+        .tool .tname { color: #c4b5fd; font-weight: 600; }
+        .tool .tsum { color: var(--text-color); font-family: ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+        .tool.pending { border-left-color: var(--warn); }
+        .tool details summary { cursor: pointer; color: var(--muted-color); margin-top: 2px; }
+        .tool details.error summary { color: #fca5a5; }
+        pre {
+            background: #0f172a; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;
+            padding: 8px; overflow-x: auto; font-family: ui-monospace, Consolas, monospace;
+            font-size: 0.78rem; white-space: pre; margin: 4px 0; max-width: 100%;
+        }
+        .tool pre { white-space: pre-wrap; max-height: 40vh; overflow-y: auto; }
+        code { font-family: ui-monospace, Consolas, monospace; font-size: 0.85em; background: rgba(255,255,255,0.07); padding: 0 3px; border-radius: 3px; }
+        pre code { background: none; padding: 0; font-size: inherit; }
+
+        .perm {
+            flex: none; display: none; margin: 0 12px 6px; padding: 8px 10px; border-radius: 8px;
+            border: 1px solid var(--danger); background: rgba(239, 68, 68, 0.14); font-size: 0.82rem;
+        }
+        .perm .ptitle { font-weight: 600; color: #fecaca; margin-bottom: 3px; }
+        .perm .pbody { font-family: ui-monospace, Consolas, monospace; overflow-wrap: anywhere; max-height: 22vh; overflow-y: auto; white-space: pre-wrap; }
+        /* 押し違えないよう、ボタンは大きく・間を空ける（評価1周目 M3） */
+        .perm .pactions { display: flex; gap: 16px; margin-top: 8px; }
+        .perm .pactions .util-btn { flex: 1; min-height: 44px; font-size: 0.9rem; }
+        .perm .pnote { font-size: 0.72rem; color: #fecaca; opacity: 0.85; margin-top: 4px; }
+        .perm .pfield { color: var(--muted-color); margin-top: 4px; }
+        .perm.other { border-color: var(--warn); background: rgba(245, 158, 11, 0.12); }
+        /* 待つ道具が変わったときに光らせる（評価1周目 M4） */
+        .perm.changed { animation: permflash 1s ease-out; }
+        @keyframes permflash { 0% { box-shadow: 0 0 0 3px #fde68a; } 100% { box-shadow: 0 0 0 0 transparent; } }
+
+        .new-btn {
+            position: absolute; right: 16px; bottom: 8px; display: none; z-index: 5;
+            border-radius: 999px; padding: 6px 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+        }
+        .conv-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+        .working { font-size: 0.75rem; color: #93c5fd; margin: 4px 0 8px; display: none; }
+
+        .composer {
+            flex: none; border-top: 1px solid rgba(255, 255, 255, 0.1); padding: 8px 12px;
+            padding-bottom: max(8px, env(safe-area-inset-bottom));
+            background: var(--card-bg);
+        }
+        .composer-row { display: flex; gap: 8px; align-items: flex-end; max-width: 820px; margin: 0 auto; }
+        textarea {
+            flex: 1; min-width: 0; resize: none; background: var(--bg-color); color: var(--text-color);
+            border: 1px solid var(--btn-border); border-radius: 6px; padding: 8px; font: inherit; font-size: 16px;
+            line-height: 1.4; max-height: 40vh; min-height: 40px;
+        }
+        .hint { font-size: 0.7rem; color: var(--muted-color); max-width: 820px; margin: 4px auto 0; }
+        /* 押しやすく（評価2周目 L7） */
+        #send-btn { min-height: 40px; }
+        .hint .util-btn { min-height: 36px; padding: 6px 12px; margin-top: 4px; }
+        .hint.warn { color: #fcd34d; }
+        .hint.err { color: #fca5a5; }
+
+        .util-btn {
+            background-color: var(--btn-bg); color: var(--text-color); border: 1px solid var(--btn-border);
+            border-radius: 4px; padding: 6px 10px; font-size: 0.8rem; font-weight: 600; cursor: pointer; font-family: inherit;
+        }
+        .util-btn:active { background-color: var(--btn-active); }
+        .util-btn:disabled { opacity: 0.5; cursor: default; }
+        .util-btn.primary { background-color: rgba(59, 130, 246, 0.25); color: #dbeafe; border-color: var(--accent-color); }
+        .util-btn.danger { background-color: rgba(239, 68, 68, 0.2); color: #fecaca; border-color: rgba(239, 68, 68, 0.5); }
+        .util-btn.ok { background-color: rgba(16, 185, 129, 0.2); color: #a7f3d0; border-color: rgba(16, 185, 129, 0.6); }
+        .banner { flex: none; margin: 6px 12px 0; padding: 6px 10px; border-radius: 6px; font-size: 0.8rem; display: none; }
+        .banner.err { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.5); color: #fecaca; }
+        /* 知らせはヘッダーの下に出し、下のボタン（許可・送る）を隠さない・押しても下へ通す（評価1周目 M6） */
+        .toast {
+            position: fixed; left: 50%; top: 60px; transform: translateX(-50%); max-width: calc(100% - 32px);
+            background: #1e293b; border: 1px solid var(--btn-border); color: var(--text-color); padding: 8px 12px;
+            border-radius: 6px; font-size: 0.8rem; display: none; z-index: 50; overflow-wrap: anywhere;
+            pointer-events: none; box-shadow: 0 2px 10px rgba(0,0,0,0.5);
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <a class="back" href="/">← 一覧</a>
+        <div class="title">
+            <div class="name" id="chat-name">PID {{ pid }}</div>
+            <div class="sub" id="chat-sub">読み込み中…</div>
+        </div>
+        <!-- 入力欄に書きかけがあれば、移る前に確かめる（移ると欄の文は消える・評価1周目 見た目 中6） -->
+        <a class="back" href="/files/{{ pid }}" style="display:inline-flex; align-items:center; min-height:36px;" title="作業フォルダのファイルを見る・書き換える／作業場のメモ"
+           onclick="return !document.getElementById('input').value.trim() || confirm('入力欄に書きかけがあります。ファイル・メモの画面へ移ると、この書きかけは消えます。移りますか？')">ファイル・メモ</a>
+        <span class="badge" id="chat-status">…</span>
+    </header>
+
+    <div class="banner err" id="banner"></div>
+
+    <div class="layout">
+        <div class="conv-col">
+            <!-- スマホでは右の欄の中身を上に畳んで出す -->
+            <details class="side-mobile" id="side-mobile">
+                <summary id="side-mobile-summary">状態・文脈・枠 ▸</summary>
+                <div class="side-body" id="side-mobile-body"></div>
+            </details>
+            <div class="conv-wrap">
+                <div class="conv" id="conv">
+                    <div class="conv-inner">
+                        <div class="more" id="more">
+                            <span class="muted" id="more-loading">読み込み中…</span>
+                            <button class="util-btn" id="more-btn" style="display:none;" onclick="loadOlder()">もっと前を読む</button>
+                            <span class="muted" id="more-start" style="display:none;">ここが会話の始まりです</span>
+                        </div>
+                        <div id="items"></div>
+                        <div class="working" id="working">作業中…</div>
+                    </div>
+                </div>
+                <button class="util-btn primary new-btn" id="new-btn" onclick="scrollToBottom()">↓ 新しい発言</button>
+            </div>
+            <div class="perm" id="perm">
+                <div class="ptitle" id="perm-title">許可を待っています</div>
+                <div class="pbody" id="perm-body"></div>
+                <div class="pactions" id="perm-actions">
+                    <button class="util-btn ok" id="perm-yes" onclick="answerPermission('yes')">はい（1）</button>
+                    <button class="util-btn danger" id="perm-no" onclick="answerPermission('no')">いいえ（Esc）</button>
+                </div>
+                <div class="pnote" id="perm-note">はい＝確認の「1.」（今回だけの許可）を選びます。「1.」が今後も許可する形なら打ちません。
+                    いいえ＝Esc。断ると作業が止まり、指示を待ちます。</div>
+            </div>
+            <div class="composer">
+                <div class="composer-row">
+                    <textarea id="input" rows="1" placeholder="Claude への指示を書く（Ctrl+Enter で送る）"></textarea>
+                    <button class="util-btn primary" id="send-btn" onclick="sendText()">送る</button>
+                </div>
+                <div class="hint" id="send-hint"></div>
+            </div>
+        </div>
+        <aside class="side" id="side"></aside>
+    </div>
+    <div class="toast" id="toast"></div>
+
+    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+    <script>
+        const PID = {{ pid | tojson }};
+        // 本アプリの画面からの送信だと分かる目印（送った履歴の「どこから」を分けるだけ）
+        const SCREEN_HEADERS = { "Content-Type": "application/json", "X-Claude-Web-App-Screen": "1" };
+        const STATUS_LABELS = { busy: "作業中", idle: "待機中", waiting: "対応待ち", shell: "シェル" };
+        // 入力待ち（送れる）とみなす状態（session_manager.INPUT_READY_STATUSES と同じ）
+        const READY = ["idle", "shell"];
+
+        let sessionId = null;
+        let startOffset = 0;   // いちばん古い項目の位置（「もっと前を読む」の before）
+        let endOffset = 0;     // 読み終えた末尾の位置（購読の offset・これより前の項目は捨てる）
+        let managed = true;
+        let inboxReady = false;
+        let status = "";
+        let permission = null;
+        let queued = null;      // 作業中で送れなかった本文（入力待ちに戻ったら送る）
+        let sending = false;
+        let loading = false;
+        const toolEls = {};     // tool_use_id → 道具の行（結果を下に付ける）
+        const pendingResults = {}; // まだ道具の行が無い結果（前の頁にある道具）
+        let lastGroup = null;   // 最後に足した応答のまとまり（同じ message.id の続きを入れる）
+        let reloadPending = false; // 読み込み中に会話が変わった（読み終えたら読み直す）
+        let lastTargetId = null;   // 帯に出している待つ道具（変わったらボタンを少し押せなくする）
+        let permUnlockTimer = null;
+        let permUnlockAt = 0;      // 待つ道具が変わったときのロックの終わる時刻（ミリ秒）
+        let unmanagedConsent = false; // 台帳に無い相手へ送ることに、この画面で同意したか（積んだ本文に引き継ぐ）
+        // 送り手が照らせずに断った未解決の並び（signature → 理由）。その並びにはボタンを出さない（評価3周目 M3）
+        const refusedPermissions = {};
+        // 待ちの種類の日本語（生の値は出さない・評価2周目 L5）
+        const WAITING_LABELS = {
+            "permission prompt": "許可の確認",
+            "sandbox request": "サンドボックスの許可",
+            "input needed": "質問への答え",
+            "worker request": "サブエージェントからの依頼",
+        };
+        function waitingLabel(value) {
+            return WAITING_LABELS[value] || (value ? "応答" : "");
+        }
+        // 指で操作する端末（スマホ）か。案内の言い方を変える
+        const COARSE = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+
+        function escapeHtml(text) {
+            return String(text === null || text === undefined ? "" : text)
+                .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+        }
+
+        // 最低限のマークダウン: ``` のコードブロックと `インライン` だけ（ほかはそのまま・HTML はエスケープ）
+        function renderMarkdown(text) {
+            const out = [];
+            const re = /```([^\n`]*)\n([\s\S]*?)(?:```|$)/g;
+            let last = 0, m;
+            while ((m = re.exec(text)) !== null) {
+                out.push(inlineMd(text.slice(last, m.index)));
+                out.push(`<pre><code>${escapeHtml(m[2].replace(/\n$/, ""))}</code></pre>`);
+                last = re.lastIndex;
+            }
+            out.push(inlineMd(text.slice(last)));
+            return out.join("");
+        }
+        function inlineMd(text) {
+            return escapeHtml(text).replace(/`([^`\n]+)`/g, "<code>$1</code>");
+        }
+
+        function formatTime(at) {
+            if (!at) return "";
+            const d = new Date(at);
+            if (isNaN(d)) return "";
+            const now = new Date();
+            const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+            return d.toDateString() === now.toDateString() ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+        }
+
+        function showToast(text, ms) {
+            const el = document.getElementById("toast");
+            el.innerText = text;
+            el.style.display = "block";
+            clearTimeout(showToast.timer);
+            showToast.timer = setTimeout(() => { el.style.display = "none"; }, ms || 4000);
+        }
+
+        function showBanner(text) {
+            const el = document.getElementById("banner");
+            el.innerText = text || "";
+            el.style.display = text ? "block" : "none";
+        }
+
+        // 読み込みの一時の失敗（通信など）。終了扱いにせず、読み直しのボタンを出す
+        function showReloadBanner(reason) {
+            const el = document.getElementById("banner");
+            el.innerHTML = `会話を読めませんでした（${escapeHtml(reason)}）。 `
+                + `<button class="util-btn" onclick="loadFirst()">再読み込み</button>`;
+            el.style.display = "block";
+        }
+
+        /* ---- 項目の描画 ---- */
+
+        function resultHtml(item) {
+            const len = (item.text || "").length;
+            const label = item.is_error ? `失敗の結果（${len}字）` : `結果（${len}字）`;
+            return `<details class="${item.is_error ? "error" : ""}"><summary>${label}</summary><pre>${escapeHtml(item.text || "（空）")}</pre></details>`;
+        }
+
+        function attachResult(item) {
+            const host = item.tool_use_id && toolEls[item.tool_use_id];
+            if (host) {
+                host.classList.remove("pending");
+                host.insertAdjacentHTML("beforeend", resultHtml(item));
+                return true;
+            }
+            return false;
+        }
+
+        // 項目を1つの要素にする（応答と道具は同じ message.id のまとまりへ入れる）
+        function buildNodes(items) {
+            const frag = document.createDocumentFragment();
+            let group = null;
+            const nodes = [];
+            for (const item of items) {
+                if (item.kind === "assistant" || item.kind === "tool_use") {
+                    if (!group || !item.msg_id || group.dataset.msg !== item.msg_id) {
+                        group = document.createElement("div");
+                        group.className = "msg assistant";
+                        group.dataset.msg = item.msg_id || "";
+                        group.innerHTML = `<div class="who">Claude ${escapeHtml(formatTime(item.at))}</div>`;
+                        nodes.push(group);
+                    }
+                    if (item.kind === "assistant") {
+                        const div = document.createElement("div");
+                        div.className = "text";
+                        div.innerHTML = renderMarkdown(item.text || "");
+                        group.appendChild(div);
+                    } else {
+                        const div = document.createElement("div");
+                        div.className = "tool pending";
+                        div.innerHTML = `<span class="tname">${escapeHtml(item.name)}</span> <span class="tsum">${escapeHtml(item.summary || "")}</span>`;
+                        if (item.tool_use_id) {
+                            toolEls[item.tool_use_id] = div;
+                            if (pendingResults[item.tool_use_id]) {
+                                div.classList.remove("pending");
+                                div.insertAdjacentHTML("beforeend", resultHtml(pendingResults[item.tool_use_id]));
+                                delete pendingResults[item.tool_use_id];
+                            }
+                        }
+                        group.appendChild(div);
+                    }
+                    continue;
+                }
+                if (item.kind === "tool_result") {
+                    if (!attachResult(item)) {
+                        // 道具の行が前の頁にある。読んだら付ける
+                        if (item.tool_use_id) pendingResults[item.tool_use_id] = item;
+                    }
+                    continue;
+                }
+                group = null;
+                const div = document.createElement("div");
+                if (item.kind === "user") {
+                    div.className = "msg user";
+                    // 機械（管理側の役など）からの伝言だけ印を付ける（ほかは「あなた」。本アプリの自動の文も含む）
+                    const machine = /^\s*【機械からの伝言/.test(item.text || "");
+                    const who = machine ? '<span class="badge shell">機械からの文</span>' : "あなた";
+                    div.innerHTML = `<div class="who">${who} ${escapeHtml(formatTime(item.at))}</div><div class="body">${escapeHtml(item.text)}</div>`;
+                } else {
+                    div.className = "notice";
+                    div.innerText = `${item.text || ""}${item.at ? "  " + formatTime(item.at) : ""}`;
+                }
+                nodes.push(div);
+            }
+            nodes.forEach(n => frag.appendChild(n));
+            return { frag, first: nodes[0] || null, last: group };
+        }
+
+        function nearBottom() {
+            const conv = document.getElementById("conv");
+            return conv.scrollHeight - conv.scrollTop - conv.clientHeight < 120;
+        }
+        function scrollToBottom() {
+            const conv = document.getElementById("conv");
+            conv.scrollTop = conv.scrollHeight;
+            document.getElementById("new-btn").style.display = "none";
+        }
+        // 一番下まで読んだら「↓ 新しい発言」を消す
+        document.getElementById("conv").addEventListener("scroll", () => {
+            if (nearBottom()) document.getElementById("new-btn").style.display = "none";
+        });
+
+        function appendItems(items) {
+            if (!items.length) return;
+            const stick = nearBottom();
+            const box = document.getElementById("items");
+            // 続きの応答（同じ message.id）は、前のまとまりへ入れる
+            let rest = items;
+            if (lastGroup && lastGroup.isConnected) {
+                while (rest.length && (rest[0].kind === "assistant" || rest[0].kind === "tool_use")
+                        && rest[0].msg_id && rest[0].msg_id === lastGroup.dataset.msg) {
+                    const one = buildNodes([rest[0]]);
+                    // まとまりの見出しを除いた中身だけを移す
+                    const tmp = one.frag.firstChild;
+                    while (tmp && tmp.childNodes.length > 1) lastGroup.appendChild(tmp.childNodes[1]);
+                    rest = rest.slice(1);
+                }
+                // 結果だけが続くときは、道具の行に付ける
+                while (rest.length && rest[0].kind === "tool_result") {
+                    if (!attachResult(rest[0]) && rest[0].tool_use_id) pendingResults[rest[0].tool_use_id] = rest[0];
+                    rest = rest.slice(1);
+                }
+            }
+            if (rest.length) {
+                const built = buildNodes(rest);
+                box.appendChild(built.frag);
+                // 最後に足した要素が応答のまとまりなら、次の差分の続き（同じ message.id）をそこへ入れる
+                const tail = [...rest].reverse().find(i => i.kind !== "tool_result");
+                if (tail) {
+                    lastGroup = (tail.kind === "assistant" || tail.kind === "tool_use") ? box.lastElementChild : null;
+                }
+            }
+            if (stick) {
+                scrollToBottom();
+            } else {
+                // 上を読んでいる間に増えた。浮いたボタンで知らせる（読んでいる所は動かさない）
+                document.getElementById("new-btn").style.display = "block";
+            }
+        }
+
+        function prependItems(items) {
+            if (!items.length) return;
+            const conv = document.getElementById("conv");
+            const before = conv.scrollHeight;
+            const box = document.getElementById("items");
+            const built = buildNodes(items);
+            box.insertBefore(built.frag, box.firstChild);
+            // 読んでいた所が動かないように
+            conv.scrollTop += conv.scrollHeight - before;
+        }
+
+        function resetItems() {
+            document.getElementById("items").innerHTML = "";
+            for (const k of Object.keys(toolEls)) delete toolEls[k];
+            for (const k of Object.keys(pendingResults)) delete pendingResults[k];
+            lastGroup = null;
+        }
+
+        /* ---- 読み込みと購読 ---- */
+
+        // 頁の上の印: 読み込み中／もっと前を読む／ここが会話の始まり
+        function setMore(state) {
+            document.getElementById("more-loading").style.display = state === "loading" ? "inline" : "none";
+            document.getElementById("more-btn").style.display = state === "more" ? "inline-block" : "none";
+            document.getElementById("more-start").style.display = state === "start" ? "inline" : "none";
+        }
+
+        async function loadFirst() {
+            if (loading) {
+                // 読み込み中に会話が変わった。読み終えたらもう一度読む（評価1周目 L2）
+                reloadPending = true;
+                return;
+            }
+            loading = true;
+            reloadPending = false;
+            setMore("loading");
+            try {
+                const res = await fetch(`/api/sessions/${PID}/chat?limit=60`, { headers: SCREEN_HEADERS });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.ok) {
+                    if (res.status === 404) {
+                        showBanner(data.error || "このセッションは見つかりません（終わったかもしれません）。");
+                        setStatus("gone");
+                    } else {
+                        // 一時の失敗は終了扱いにしない（評価2周目 L6）
+                        showReloadBanner(data.error || `HTTP ${res.status}`);
+                    }
+                    setMore("none");
+                    return;
+                }
+                showBanner("");
+                resetItems();
+                sessionId = data.session_id;
+                startOffset = data.start;
+                endOffset = data.end;
+                managed = data.managed;
+                inboxReady = data.inbox;
+                document.getElementById("chat-name").innerText = data.name || data.project_key || `PID ${PID}`;
+                document.getElementById("chat-sub").innerText = `${data.project_key || data.cwd} ・ PID ${PID}${managed ? "" : " ・ 管理対象外"}`;
+                document.title = `会話: ${data.name || data.project_key || PID}`;
+                appendItems(data.items);
+                if (!data.items.length) {
+                    document.getElementById("items").innerHTML = '<div class="notice">まだ発言がありません。</div>';
+                }
+                setMore(data.has_more ? "more" : "start");
+                scrollToBottom();
+                setStatus(data.status, data.waiting_for);
+                renderPermission(data.permission);
+                updateHint();
+                subscribe();
+                trySendQueued();
+            } catch (e) {
+                showReloadBanner(e.message);
+                setMore("none");
+            } finally {
+                loading = false;
+                if (reloadPending) loadFirst();
+            }
+        }
+
+        // 許可の状態だけを取り直す（答えが 409 で断られた後・評価1周目 L4）
+        async function refreshPermission() {
+            try {
+                const res = await fetch(`/api/sessions/${PID}/chat?limit=1`, { headers: SCREEN_HEADERS });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.ok) return;
+                setStatus(data.status, data.waiting_for);
+                renderPermission(data.permission);
+            } catch (e) {
+                // 次の状態の知らせで直る
+            }
+        }
+
+        async function loadOlder() {
+            const btn = document.getElementById("more-btn");
+            btn.disabled = true;
+            try {
+                const res = await fetch(`/api/sessions/${PID}/chat?limit=60&before=${startOffset}`, { headers: SCREEN_HEADERS });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+                if (data.session_id !== sessionId) { loadFirst(); return; }
+                prependItems(data.items.filter(i => i.offset < startOffset));
+                startOffset = data.start;
+                setMore(data.has_more ? "more" : "start");
+            } catch (e) {
+                showToast(`前を読めませんでした: ${e.message}`);
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        const socket = io({ transports: ["polling"], query: { page: "chat" } });
+
+        function subscribe() {
+            // 繋がっていなければ socket.io が溜めておき、繋がったときに送る
+            socket.emit("chat_subscribe", { pid: PID, session_id: sessionId, offset: endOffset });
+        }
+
+        let everConnected = false;
+        socket.on("connect", () => {
+            // 繋がり直したら、読み終えた位置から続きを頼み、許可の状態も取り直す（評価2周目 M2）
+            if (everConnected && sessionId !== null) {
+                subscribe();
+                refreshPermission();
+            }
+            everConnected = true;
+        });
+        socket.on("disconnect", () => showToast("サーバーとの接続が切れました。繋がり直したら続きを読みます。"));
+
+        socket.on("chat_items", (msg) => {
+            if (msg.pid !== PID || msg.session_id !== sessionId) return;
+            const fresh = (msg.items || []).filter(i => i.offset >= endOffset);
+            if (fresh.length && document.querySelector("#items > .notice:only-child")) {
+                document.getElementById("items").innerHTML = "";
+            }
+            appendItems(fresh);
+            endOffset = Math.max(endOffset, msg.end || 0);
+        });
+
+        socket.on("chat_reset", (msg) => {
+            if (msg.pid !== PID) return;
+            // /clear・起こし直しで会話が変わった・会話記録が書き直された・一度に読めないほど増えた。末尾から読み直す
+            if (msg.session_id !== sessionId && queued) {
+                // 前の会話へ向けて積んだ本文は、新しい会話へ黙って送らない（評価2周目 L4）
+                restoreQueued();
+                showToast("会話が新しくなったので、積んでいた本文は送らずに欄へ戻しました。", 8000);
+            } else {
+                showToast(msg.session_id !== sessionId
+                    ? "会話が新しくなりました（/clear など）。新しい会話を読みます。"
+                    : "会話記録が大きく変わったので、末尾から読み直します。");
+            }
+            loadFirst();
+            loadSide();
+        });
+
+        socket.on("chat_status", (msg) => {
+            if (msg.pid !== PID) return;
+            setStatus(msg.status, msg.waiting_for);
+            renderPermission(msg.permission);
+            trySendQueued();
+        });
+
+        socket.on("chat_gone", (msg) => {
+            if (msg.pid !== PID) return;
+            setStatus("gone");
+            showBanner("このセッションは終わりました（プロセスが居ません）。一覧から開始し直してください。");
+            renderPermission(null);
+            // 積んでいた本文は送れないので欄に戻す（評価1周目 M2）
+            restoreQueued();
+        });
+
+        socket.on("chat_error", (msg) => showToast(msg.error || "購読できませんでした"));
+
+        function setStatus(value, waitingFor) {
+            status = value || "";
+            const el = document.getElementById("chat-status");
+            if (value === "gone") {
+                el.className = "badge gone";
+                el.innerText = "終了";
+                document.getElementById("working").style.display = "none";
+                return;
+            }
+            el.className = `badge ${STATUS_LABELS[status] ? status : ""}`;
+            el.innerText = STATUS_LABELS[status] || status || "不明";
+            el.title = waitingFor ? `待ち: ${waitingLabel(waitingFor)}` : "";
+            // 作業中は会話の一番下に「作業中…」（評価1周目 L9）
+            document.getElementById("working").style.display = status === "busy" ? "block" : "none";
+        }
+
+        /* ---- 許可の確認 ---- */
+
+        // 帯に出す入力の項目（Edit は old_string・new_string、Write は content の先頭数行。評価1周目 M5）
+        const PERM_FIELDS = [
+            ["command", "コマンド"], ["file_path", "ファイル"], ["notebook_path", "ノート"], ["path", "パス"],
+            ["url", "URL"], ["pattern", "パターン"], ["description", "説明"],
+            ["old_string", "置き換え前"], ["new_string", "置き換え後"], ["content", "書く中身（先頭）"],
+        ];
+
+        function setPermButtons(enabled) {
+            document.getElementById("perm-yes").disabled = !enabled;
+            document.getElementById("perm-no").disabled = !enabled;
+        }
+
+        function renderPermission(view) {
+            permission = view;
+            const box = document.getElementById("perm");
+            if (!view) { box.style.display = "none"; lastTargetId = null; return; }
+            box.style.display = "block";
+            const target = view.target;
+            const actions = document.getElementById("perm-actions");
+            const note = document.getElementById("perm-note");
+            const body = document.getElementById("perm-body");
+            if (!view.permission) {
+                // 質問への答え待ちなど（はい／いいえでは答えられない）
+                box.className = "perm other";
+                document.getElementById("perm-title").innerText = `${waitingLabel(view.waiting_for) || "応答"}を待っています`;
+                body.innerText = "この画面では答えられません。PC か claude.ai の画面で答えてください。";
+                actions.style.display = "none";
+                note.style.display = "none";
+                lastTargetId = null;
+                return;
+            }
+            // どの道具かを書く（サブエージェント・計画の承認・質問・裏の仕事なら答えない・評価1周目 H1・H2）
+            const pending = view.pending || [];
+            const signature = view.signature || (target ? target.tool_use_id : "");
+            // 送り手が照らせずに断った並びは、この画面では答えない（評価3周目 M3）
+            const refused = refusedPermissions[signature];
+            const answerable = view.answerable !== false && !!target && !refused;
+            box.className = answerable ? "perm" : "perm other";
+            actions.style.display = answerable ? "flex" : "none";
+            note.style.display = answerable ? "block" : "none";
+            document.getElementById("perm-title").innerText = view.multi
+                ? `許可を待っています（並べて呼んだ道具 ${pending.length} つ）`
+                : target
+                    ? `許可を待っています: ${target.name}`
+                    : "許可を待っています（どの道具かは会話記録から読めませんでした）";
+            const parts = [];
+            if (!answerable) {
+                const reason = refused || view.blocked || "この確認には答えられません";
+                parts.push(`<div>PC か claude.ai の画面で答えてください（${escapeHtml(reason)}）。</div>`);
+            }
+            const fieldsHtml = (use) => {
+                const input = use.input || {};
+                const rows = [];
+                for (const [key, label] of PERM_FIELDS) {
+                    if (input[key]) rows.push(`<div class="pfield">${escapeHtml(label)}</div><div>${escapeHtml(input[key])}</div>`);
+                }
+                if (!Object.keys(input).length && use.summary) rows.push(`<div>${escapeHtml(use.summary)}</div>`);
+                return rows.join("");
+            };
+            if (view.multi) {
+                // 並べて呼んだ道具: 画面に出ている（確認の中身が当たる）1つに答える（評価3周目 M2）
+                if (answerable) parts.push("<div>並べて呼んだ道具のうち、画面に出ているものに答えます（どれか決められなければ答えません）。</div>");
+                for (const use of pending) {
+                    parts.push(`<div class="pfield">候補: ${escapeHtml(use.name)}</div><div>${escapeHtml(use.summary || "")}</div>`);
+                }
+            } else if (target) {
+                parts.push(fieldsHtml(target));
+            }
+            body.innerHTML = parts.join("");
+            const id = signature || null;
+            if (answerable && id !== lastTargetId) {
+                // 待つ道具が変わった。押し違えないよう約1秒押せなくし、帯を光らせる（評価1周目 M4）
+                setPermButtons(false);
+                box.classList.remove("changed");
+                void box.offsetWidth;
+                box.classList.add("changed");
+                clearTimeout(permUnlockTimer);
+                permUnlockAt = Date.now() + 1000;
+                permUnlockTimer = setTimeout(() => setPermButtons(true), 1000);
+            }
+            lastTargetId = id;
+        }
+
+        async function answerPermission(answer) {
+            if (!permission || !permission.target || permission.answerable === false) return;
+            const target = permission.target;
+            const signature = permission.signature || target.tool_use_id;
+            if (refusedPermissions[signature]) return;
+            // 画面が見ていた未解決の道具の並び（サーバーは今の並びとちょうど同じときだけ答える）
+            const ids = (permission.pending || [target]).map(p => p.tool_use_id);
+            const body = { answer, tool_use_ids: ids };
+            if (!managed) {
+                if (!confirm("このアプリが起こしていないセッションです（PC で人が使っているかもしれません）。答えますか？")) return;
+                body.allow_unmanaged = true;
+            }
+            setPermButtons(false);
+            try {
+                const res = await fetch(`/api/sessions/${PID}/answer`, {
+                    method: "POST", headers: SCREEN_HEADERS, body: JSON.stringify(body),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.ok) {
+                    showToast(data.error || `答えられませんでした（HTTP ${res.status}）`, 9000);
+                    // 送り手が画面を見て照らせなかった（打っていない）。この並びにはもうボタンを出さない（評価3周目 M3）
+                    const unmatchable = data.code === "no_dialog"
+                        || (data.code === "mismatch" && ["mismatch", "not_plain_yes"].includes(data.reason));
+                    if (unmatchable) {
+                        refusedPermissions[signature] = refusalReason(data);
+                    }
+                    // 断られたら（もう閉じた・別の道具になった等）、今の許可の状態を取り直す（評価1周目 L4）
+                    if (res.status === 409) refreshPermission();
+                    if (unmatchable) renderPermission(permission);
+                } else {
+                    showToast(answer === "yes"
+                        ? (data.result.confirmed ? "許可しました。" : "「1」を打ちました（確認が閉じたかはまだ分かりません）。")
+                        : (data.result.confirmed ? "断りました（Esc）。" : "Esc を打ちました（確認が閉じたかはまだ分かりません）。"));
+                }
+            } catch (e) {
+                showToast(`答えられませんでした: ${e.message}`);
+            } finally {
+                // ロックを外すのは、ロックの時刻を過ぎていて、帯の道具が答えたものと同じときだけ。
+                // 違えば（答えている間に別の道具の確認になった）ロックのタイマーに任せる（評価2周目 M1）
+                const current = permission ? (permission.signature || (permission.target && permission.target.tool_use_id)) : null;
+                if (Date.now() >= permUnlockAt && current === signature) setPermButtons(true);
+            }
+        }
+
+        // 送り手が照らせずに断った理由の短い言葉（帯に出す）
+        function refusalReason(data) {
+            if (data.code === "no_dialog") return "この画面からは確認の表示を読めませんでした";
+            if (data.reason === "not_plain_yes") return "「1.」が今回だけの許可ではありませんでした";
+            const text = String(data.error || "");
+            return text.split("。")[0] || "確認の中身を照らせませんでした";
+        }
+
+        /* ---- 送信 ---- */
+
+        const SEND_KEY_HINT = COARSE ? "送るボタンで送ります（Enter は改行）。" : "Ctrl+Enter で送ります（Enter は改行）。";
+
+        function updateHint() {
+            const hint = document.getElementById("send-hint");
+            if (queued) {
+                // 積んだ本文の先頭と、取り消して欄へ戻すボタン（評価1周目 M1）
+                const head = queued.replace(/\s+/g, " ").slice(0, 30) + (queued.length > 30 ? "…" : "");
+                hint.className = "hint warn";
+                hint.innerHTML = `作業中のため、終わったら送ります（この画面を開いている間だけ）:「${escapeHtml(head)}」 `
+                    + `<button class="util-btn" onclick="restoreQueued()">取り消して欄に戻す</button>`;
+                return;
+            }
+            const text = document.getElementById("input").value;
+            if (!inboxReady && text.includes("\n")) {
+                hint.className = "hint warn";
+                hint.innerText = "この相手には受け箱（mod）が無く打鍵で送るため、改行は空白になって1行で届きます。";
+                return;
+            }
+            hint.className = "hint";
+            hint.innerText = (inboxReady
+                ? "受け箱で送ります（改行はそのまま届きます）。"
+                : "打鍵で送ります（改行は空白になります）。") + SEND_KEY_HINT;
+        }
+
+        // 積んだ本文を欄へ戻す（欄に書きかけがあれば、その前に改行でつなげる）
+        function restoreQueued() {
+            if (!queued) return;
+            const input = document.getElementById("input");
+            input.value = input.value.trim() ? `${queued}\n${input.value}` : queued;
+            queued = null;
+            autoGrow();
+            updateHint();
+        }
+
+        // 積んだ本文があり、入力待ちなら送る（状態の知らせ・読み直し・積んだ直後に呼ぶ・評価1周目 M2）
+        function trySendQueued() {
+            if (!queued || sending || !READY.includes(status)) return;
+            const text = queued;
+            queued = null;
+            updateHint();
+            doSend(text, true);
+        }
+
+        function sendText() {
+            const input = document.getElementById("input");
+            const text = input.value;
+            if (!text.trim() || sending) return;
+            if (/^\s*[\/!#]/.test(text)) {
+                showToast("/ ・ ! ・ # で始まる文は送れません（コマンドとして読まれるため）。/clear は右の欄のボタンで送れます。", 7000);
+                return;
+            }
+            if (queued) {
+                // 積んでいる間に送った分は、積んだ本文に改行でつなげて足す（上書きしない・評価1周目 H1）
+                queued = `${queued}\n${text}`;
+                input.value = "";
+                autoGrow();
+                updateHint();
+                showToast("作業中なので、積んである本文の後ろに足しました（終わったらまとめて送ります）。", 6000);
+                // 既に入力待ちへ戻っていれば、そのまま送る（評価2周目 L2）
+                trySendQueued();
+                return;
+            }
+            scrollToBottom();
+            doSend(text, false);
+        }
+
+        // 送れなかった本文を欄へ戻す（欄に書きかけがあれば、その前に改行でつなげる）
+        function returnToInput(text) {
+            const input = document.getElementById("input");
+            if (input.value === text) return;
+            input.value = input.value.trim() ? `${text}\n${input.value}` : text;
+            autoGrow();
+        }
+
+        async function doSend(text, fromQueue) {
+            const body = { text, keep_newlines: true };
+            if (!managed) {
+                // 積んだ本文を後で送るときは、積んだときの同意を引き継ぐ（確認を出し直さない・評価2周目 L3）
+                if (!(fromQueue && unmanagedConsent)) {
+                    if (!confirm("このアプリが起こしていないセッションです（PC で人が使っているかもしれません）。送りますか？")) {
+                        if (fromQueue) returnToInput(text);
+                        return;
+                    }
+                    unmanagedConsent = true;
+                }
+                body.allow_unmanaged = true;
+            }
+            await postSend(body, text, fromQueue);
+        }
+
+        async function postSend(body, text, fromQueue) {
+            const input = document.getElementById("input");
+            const btn = document.getElementById("send-btn");
+            sending = true;
+            btn.disabled = true;
+            btn.innerText = "送信中…";
+            try {
+                const res = await fetch(`/api/sessions/${PID}/send`, {
+                    method: "POST", headers: SCREEN_HEADERS, body: JSON.stringify(body),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.ok) {
+                    if (body.text && input.value === text) input.value = "";
+                    autoGrow();
+                    if (data.result && data.result.newlines_collapsed) {
+                        showToast("打鍵で送ったため、改行は空白にして1行で送りました。", 6000);
+                    }
+                } else if (res.status === 409 && data.code === "busy" && body.text && !String(data.error || "").includes("別の送信")) {
+                    // 作業中。入力待ちに戻ったら送る（送っている間に足された分があれば、その前につなげる）
+                    queued = queued ? `${text}\n${queued}` : text;
+                    if (input.value === text) input.value = "";
+                    autoGrow();
+                    showToast("作業中です。終わったら送ります。");
+                    // 断られた直後に既に入力待ちへ戻っていることがある。状態を読み直してから送る
+                    // （積む前に届いた状態の知らせを取りこぼさないよう、いつも読み直す）
+                    refreshPermission().then(trySendQueued);
+                } else {
+                    if (fromQueue && body.text) returnToInput(text);
+                    const msg = data.error || `送れませんでした（HTTP ${res.status}）`;
+                    const extra = data.code === "draft_present" ? "（相手の入力欄に書きかけがあります）" : "";
+                    showToast(msg + extra, 9000);
+                }
+            } catch (e) {
+                if (fromQueue && body.text) returnToInput(text);
+                showToast(`送れませんでした（通信の失敗）: ${e.message}。届いたかは会話で確かめてください。`, 9000);
+            } finally {
+                sending = false;
+                btn.disabled = false;
+                btn.innerText = "送る";
+                updateHint();
+            }
+        }
+
+        async function sendClear() {
+            if (!confirm("このセッションへ /clear を送りますか？\n今の会話の文脈は空になります（引き継ぎは書かせません。必要なら先に「{{ handoff_file }} を書いて」と送ってください）。")) return;
+            const body = { clear: true };
+            if (!managed) {
+                if (!confirm("このアプリが起こしていないセッションです。それでも /clear しますか？")) return;
+                body.allow_unmanaged = true;
+            }
+            await postSend(body, "", false);
+        }
+
+        function autoGrow() {
+            const input = document.getElementById("input");
+            input.style.height = "auto";
+            input.style.height = Math.min(input.scrollHeight + 2, window.innerHeight * 0.4) + "px";
+        }
+
+        document.getElementById("input").addEventListener("input", () => { autoGrow(); updateHint(); });
+        document.getElementById("input").addEventListener("keydown", (e) => {
+            // Enter は改行（スマホの打ちやすさのため）。Ctrl+Enter・⌘+Enter で送る
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                sendText();
+            }
+        });
+
+        /* ---- 右の欄（文脈・枠・裏の仕事） ---- */
+
+        function meterClass(pct) {
+            return pct >= 90 ? "meter danger" : (pct >= 70 ? "meter warn" : "meter");
+        }
+
+        function fmtTokens(n) {
+            if (n === null || n === undefined) return "?";
+            return n >= 1000000 ? `${(n / 1000000).toFixed(1)}M` : `${Math.round(n / 1000)}k`;
+        }
+
+        function windowLine(label, w, resets) {
+            const pct = w && w.known ? Number(w.used_percentage) : NaN;
+            if (!isFinite(pct)) return `<div class="muted">${label}: 分からない</div>`;
+            return `<div>${label} ${Math.round(pct)}%${resets ? ` <span class="muted">（${escapeHtml(resets)} に戻る）</span>` : ""}</div>
+                <div class="${meterClass(pct)}"><i style="width:${Math.min(100, Math.max(0, pct))}%"></i></div>`;
+        }
+
+        function sideHtml(data) {
+            const parts = [];
+            const u = data.usage || {};
+            parts.push("<h3>文脈</h3>");
+            if (typeof u.context_pct === "number") {
+                const approx = u.context_window_source && u.context_window_source !== "statusline" ? "≈" : "";
+                parts.push(`<div>${fmtTokens(u.context_tokens)} / ${approx}${fmtTokens(u.context_window)}（${u.context_pct}%）</div>
+                    <div class="${meterClass(u.context_pct)}"><i style="width:${Math.min(100, u.context_pct)}%"></i></div>`);
+                if (u.model) parts.push(`<div class="muted">${escapeHtml(u.model)}</div>`);
+            } else {
+                parts.push('<div class="muted">まだ分からない</div>');
+            }
+            parts.push(`<div class="muted">最後の入力 ${escapeHtml(formatTime(data.last_user_at) || "なし")} ・ 最後の応答 ${escapeHtml(formatTime(data.last_assistant_at) || "なし")}</div>`);
+            const a = data.account;
+            parts.push("<h3>アカウントの枠</h3>");
+            if (a) {
+                parts.push(`<div>${escapeHtml(a.label || a.name)}${a.provider_label ? ` <span class="muted">${escapeHtml(a.provider_label)}</span>` : ""}</div>`);
+                if (a.five_hour || a.weekly) {
+                    if (a.five_hour && a.five_hour.not_applicable) {
+                        parts.push('<div class="muted">この方式には枠がありません</div>');
+                    } else {
+                        parts.push(windowLine("5時間", a.five_hour, a.five_hour_resets));
+                        parts.push(windowLine("週", a.weekly, a.weekly_resets));
+                    }
+                }
+                if (a.over_line) parts.push(`<div style="color:#fcd34d;">▲ ${escapeHtml(a.over_line)}</div>`);
+            } else {
+                parts.push('<div class="muted">読めませんでした</div>');
+            }
+            parts.push("<h3>裏の仕事</h3>");
+            const bg = data.background || [];
+            if (!bg.length) {
+                parts.push('<div class="muted">走っているものはありません</div>');
+            } else {
+                parts.push(`<div>${bg.length} 件</div>`);
+                for (const b of bg) {
+                    parts.push(`<div class="muted" style="overflow-wrap:anywhere;">・${escapeHtml(b.label || b.name || b.id)}${b.name && b.label ? `（${escapeHtml(b.name)}）` : ""}</div>`);
+                }
+            }
+            parts.push("<h3>操作</h3>");
+            parts.push(`<div class="side-actions"><button class="util-btn danger" onclick="sendClear()" title="会話を空にする（確認を挟みます）">/clear</button></div>`);
+            parts.push('<div class="muted" style="margin-top:4px;">/compact はこの画面からは送れません（送信口が / で始まる文を受けないため）。</div>');
+            return parts.join("");
+        }
+
+        async function loadSide() {
+            try {
+                const res = await fetch(`/api/sessions/${PID}/chat/side`, { headers: SCREEN_HEADERS });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.ok) return;
+                inboxReady = data.inbox;
+                managed = data.managed;
+                // 状態の知らせを取りこぼしても、積んだ本文はここでも送る（評価1周目 M2）。
+                // 状態が前と変わった・許可待ちなら、許可の帯も取り直す（評価2周目 M2）
+                if (data.status && status !== "gone") {
+                    const changed = data.status !== status;
+                    if (changed || data.status === "waiting") {
+                        refreshPermission().then(trySendQueued);
+                    } else {
+                        trySendQueued();
+                    }
+                }
+                const html = sideHtml(data);
+                document.getElementById("side").innerHTML = html;
+                document.getElementById("side-mobile-body").innerHTML = html;
+                const u = data.usage || {};
+                sideSummary = `文脈 ${typeof u.context_pct === "number" ? u.context_pct + "%" : "?"} ・ 裏の仕事 ${(data.background || []).length} ・ 枠と操作`;
+                markSummary();
+                updateHint();
+            } catch (e) {
+                // 右の欄は読めなくても会話は使える
+            }
+        }
+
+        // スマホの折りたたみの印は、閉じているとき ▸・開いているとき ▾（評価1周目 L6）
+        let sideSummary = "状態・文脈・枠";
+        function markSummary() {
+            const open = document.getElementById("side-mobile").open;
+            document.getElementById("side-mobile-summary").innerText = `${sideSummary} ${open ? "▾" : "▸"}`;
+        }
+        document.getElementById("side-mobile").addEventListener("toggle", markSummary);
+        // 指の端末では「送るボタンで送る」と案内する（評価1周目 L7）
+        document.getElementById("input").placeholder = COARSE
+            ? "Claude への指示を書く（送るボタンで送る・Enter は改行）"
+            : "Claude への指示を書く（Ctrl+Enter で送る・Enter は改行）";
+
+        loadFirst();
+        loadSide();
+        setInterval(loadSide, 10000);
+        autoGrow();
+    </script>
+</body>
+</html>

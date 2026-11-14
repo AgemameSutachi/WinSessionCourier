@@ -11,8 +11,11 @@
 
     使い方: pythonw.exe session_task_launcher.py <要求ファイル.json>
 
-要求ファイル: ``{"argv": [...], "cwd": "...", "response": "<応答ファイル>", "env_overrides": {...}}``
+要求ファイル: ``{"argv": [...], "cwd": "...", "response": "<応答ファイル>", "env_overrides": {...},
+"env_extra": {...}, "env_passthrough": [...]}``
 （env_overrides は任意。claude のアカウントの置き場 CLAUDE_CONFIG_DIR・HOME・USERPROFILE だけを足す。
+env_extra は任意。方式の変数（アカウントの env・CLAUDE_CODE_USE_BEDROCK 等。値が null の名前は落とす）。
+env_passthrough は任意。CLAUDE で始まっても残す名前（設定 env_passthrough）。
 タスク・制限トークンの道は本アプリの env を渡せないため、別のアカウントで起こすときはここで載せる）
 応答ファイル: ``{"pid": 1234, "win_session": 1}`` または ``{"error": "..."}``
 
@@ -25,6 +28,10 @@ import json
 import os
 import subprocess
 import sys
+
+# 同じフォルダの claude_env（標準ライブラリだけ）を読む。pythonw で単独に起こされても見つかるように
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import claude_env  # noqa: E402
 
 # CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP
 CREATION_FLAGS = 0x00000010 | 0x00000200
@@ -41,13 +48,26 @@ def current_win_session():
 OVERRIDE_KEYS = ("CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE")
 
 
-def sanitized_env(overrides=None):
-    """Claude Code 由来のマーカーを除いた環境変数（session_manager.sanitize_env と同じ規則）に、
-    アカウントの置き場（overrides のうち OVERRIDE_KEYS の文字列だけ）を足したもの。"""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("CLAUDE")}
+def sanitized_env(overrides=None, extra=None, passthrough=None):
+    """Claude Code 由来のマーカーを除いた環境変数（session_manager.sanitize_env と同じ規則・claude_env.sanitize）に、
+    アカウントの置き場（overrides のうち OVERRIDE_KEYS の文字列だけ）と方式の変数（extra）を足したもの。"""
+    env = claude_env.sanitize(
+        os.environ, passthrough if isinstance(passthrough, list) else None
+    )
     for key, value in (overrides or {}).items():
         if key in OVERRIDE_KEYS and isinstance(value, str) and value:
             env[key] = value
+    if isinstance(extra, dict):
+        allowed = {
+            k: v
+            for k, v in extra.items()
+            if isinstance(k, str)
+            and claude_env.ENV_NAME_PATTERN.match(k)
+            and k.upper() not in claude_env.PLACE_KEYS
+            and k.upper() not in claude_env.NEVER_PASS
+            and (v is None or isinstance(v, str))
+        }
+        env = claude_env.apply_overrides(env, allowed)
     return env
 
 
@@ -74,7 +94,11 @@ def main():
         proc = subprocess.Popen(
             request["argv"],
             cwd=request["cwd"],
-            env=sanitized_env(request.get("env_overrides")),
+            env=sanitized_env(
+                request.get("env_overrides"),
+                request.get("env_extra"),
+                request.get("env_passthrough"),
+            ),
             creationflags=CREATION_FLAGS,
             startupinfo=si,
             close_fds=True,

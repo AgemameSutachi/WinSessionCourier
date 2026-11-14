@@ -37,6 +37,8 @@ from xml.sax.saxutils import escape as xml_escape
 import psutil
 
 import accounts
+import app_state
+import claude_env
 import safe_console
 
 # --- 定数定義 ---------------------------------------------------------------
@@ -158,7 +160,8 @@ ELEVATION_RUN_LEVELS = {"admin": "HighestAvailable", "standard": "LeastPrivilege
 # ★AppData 配下に置かないこと。本アプリの venv は Microsoft Store 版 Python が元で、
 #   AppData への書き込みはパッケージ専用フォルダへ仮想化され、schtasks や
 #   起動役（別プロセス）からは「パスが見つかりません」になる（2026-09-24 実測）。
-TASK_LAUNCH_DIR = os.path.join(accounts.USER_DIR, ".claude-web-app", "task-launch")
+# 置き場（本物は ~/.claude-web-app。試しは CLAUDE_WEB_APP_STATE_DIR の一時フォルダ）は app_state が決める。
+TASK_LAUNCH_DIR = os.path.join(app_state.STATE_DIR, "task-launch")
 
 # タスク経由の起動を待つ時間（秒）。実測では 0.3〜0.5 秒。
 TASK_LAUNCH_TIMEOUT_SEC = 30
@@ -306,27 +309,28 @@ class SessionDraftError(SessionError):
 # --- 環境変数 ---------------------------------------------------------------
 
 
-def sanitize_env(env=None):
+def sanitize_env(env=None, passthrough=None):
     """Claude Code 由来のマーカーを取り除いた環境変数を作る。
 
     Claude Code の中から（あるいは Claude Code に起動されたプロセスから）
     `claude` を起こすと、`CLAUDE_CODE_CHILD_SESSION` などを引き継いで
     「子セッション」と判定され、**会話の記録も claude.ai へのブリッジも
     無効化される**（実測: `Transcript saving is off` の警告が出る）。
-    切り離して起動する以上、これらは必ず落とす。
+    切り離して起動する以上、CLAUDE で始まる変数は落とす。
+    ただし方式の変数（CLAUDE_CODE_USE_BEDROCK・CLAUDE_CODE_SKIP_BEDROCK_AUTH 等・claude_env.KEEP_VARS）と、
+    設定 env_passthrough に書いた名前は残す（子セッションの印 claude_env.NEVER_PASS は残さない）。
 
     Args:
         env: 元にする環境変数。省略時は現在の環境
+        passthrough: 残す名前の並び。省略時は設定の env_passthrough
 
     Returns:
         マーカーを除いた環境変数の辞書
     """
     source = os.environ if env is None else env
-    return {
-        key: value
-        for key, value in source.items()
-        if not key.upper().startswith("CLAUDE")
-    }
+    if passthrough is None:
+        passthrough = accounts.settings().get("env_passthrough")
+    return claude_env.sanitize(source, passthrough)
 
 
 # --- フォルダの信頼登録 -----------------------------------------------------
@@ -796,14 +800,36 @@ def _last_error_text():
     return f"error={code}: {ctypes.FormatError(code).strip()}"
 
 
+# env_overrides の中で、置き場の差分とは別に起動役へ渡すものの鍵（環境変数の名前にはならない形）
+EXTRA_ENV_KEY = "#extra"
+PASSTHROUGH_KEY = "#passthrough"
+
+
 def _launcher_request(argv, cwd, response_path, env_overrides):
-    """起動役（session_task_launcher.py）への要求。env の差分は決まったキーだけを載せる。"""
+    """起動役（session_task_launcher.py）への要求。env の差分は決まったキーだけを載せる。
+
+    置き場（accounts.ENV_KEYS）は env_overrides、方式の変数（アカウントの env・方式の旗。None は落とす）は
+    env_extra、残す名前（設定 env_passthrough）は env_passthrough に分けて載せる。
+    要求のファイルは起動の後すぐ消す（秘密の値を含みうる）。
+    """
     request = {"argv": argv, "cwd": cwd, "response": response_path}
-    overrides = {
-        k: v for k, v in (env_overrides or {}).items() if k in accounts.ENV_KEYS
-    }
+    source = env_overrides or {}
+    overrides = {k: v for k, v in source.items() if k in accounts.ENV_KEYS}
     if overrides:
         request["env_overrides"] = overrides
+    extra = {
+        k: v
+        for k, v in (source.get(EXTRA_ENV_KEY) or {}).items()
+        if claude_env.ENV_NAME_PATTERN.match(str(k))
+        and str(k).upper() not in claude_env.PLACE_KEYS
+        and str(k).upper() not in claude_env.NEVER_PASS
+        and (v is None or isinstance(v, str))
+    }
+    if extra:
+        request["env_extra"] = extra
+    passthrough = sorted(claude_env.passthrough_names(source.get(PASSTHROUGH_KEY)))
+    if passthrough:
+        request["env_passthrough"] = passthrough
     return request
 
 
@@ -1054,6 +1080,11 @@ def launch_session(
         how = "detached"
     # どの道でもアカウントの置き場を載せる（タスク・制限トークンの道は起動役が要求の差分を足す）
     overrides = accounts.env_overrides(assigned)
+    # 方式の変数（アカウントの env・方式の旗）と、残す名前（env_passthrough）も起動役へ渡す
+    overrides[EXTRA_ENV_KEY] = accounts.extra_env(assigned)
+    passthrough = accounts.settings().get("env_passthrough")
+    if passthrough:
+        overrides[PASSTHROUGH_KEY] = passthrough
     if resume_session_id:
         # 中の transcript_dir_for が割り当てたアカウントの置き場を見る
         validate_resume_target(cwd, resume_session_id)
@@ -1082,16 +1113,29 @@ def launch_session(
     argv = [exe, "-n", display_name] + option_args
     if resume_session_id:
         argv[1:1] = ["--resume", resume_session_id]
-    # 再開は既定で claude.ai の行の題名も渡す（どの経路の resume でも。外すときは呼び手が "" を渡す）。
-    # 再開で新しく作られる行（別のアカウント・前の行が使えないとき）は -n の名前が渡らず、題名を明示しない行は
-    # claude.ai が発言のたびに中身から題名を付け替える（2026-10-28 実測: example-game-b の行が自動の区切りの後に
-    # 「Example-game-b の NOW.md 引き継ぎ」になった。--remote-control で作った練習の行は名前どおり）。
-    # 公式資料で題名を渡す入口は --remote-control "<名前>"。前の行へつなぎ直したときは、その行の題名は変わらない
-    if remote_control_name is None and resume_session_id:
+    # claude.ai のリンク（設定 remote_control）:
+    #   inherit（既定）: 今までどおり。新しい会話には付けず claude のグローバル設定 remoteControlAtStartup に任せる
+    #   on: 新しい会話にも --remote-control を付ける（作者の環境以外では、グローバル設定に頼らないためこちら）
+    #   off: 付けない（題名を渡す再開の分も。claude のグローバル設定が on なら claude 自身は繋ぐ）
+    # サブスクリプションでない方式には Remote Control が無いので、どの設定でも付けない
+    rc_mode = accounts.remote_control_mode()
+    linkable = accounts.features(assigned)["remote_link"] and rc_mode != "off"
+    if not linkable:
+        remote_control_name = ""
+    elif remote_control_name is None and (resume_session_id or rc_mode == "on"):
+        # 再開は既定で claude.ai の行の題名も渡す（どの経路の resume でも。外すときは呼び手が "" を渡す）。
+        # 再開で新しく作られる行（別のアカウント・前の行が使えないとき）は -n の名前が渡らず、題名を明示しない行は
+        # claude.ai が発言のたびに中身から題名を付け替える（2026-10-28 実測: example-game-b の行が自動の区切りの後に
+        # 「Example-game-b の NOW.md 引き継ぎ」になった。--remote-control で作った練習の行は名前どおり）。
+        # 公式資料で題名を渡す入口は --remote-control "<名前>"。前の行へつなぎ直したときは、その行の題名は変わらない
         remote_control_name = display_name
     # 名前が - で始まると --remote-control が値なしと読まれ、名前が別のフラグに化けるので渡さない
     if remote_control_name and not remote_control_name.startswith("-"):
         argv[1:1] = ["--remote-control", remote_control_name]
+    elif linkable and rc_mode == "on":
+        # on で題名を渡せない（呼び手が "" を渡した・- で始まる）ときも、値なしの旗だけは付ける
+        # （直後は --resume か -n なので値と読まれない）
+        argv[1:1] = ["--remote-control"]
     if prompt:
         # 最初の指示は引数として渡す。TUI へ文字を流し込む必要がない。
         # 指示が `-` で始まっても引数と誤認されないよう `--` で区切る。
@@ -1143,18 +1187,51 @@ def _read_session_file(path):
         return None
 
 
+# npm で入れた claude は node.exe で動き、コマンドラインに claude-code のパッケージか claude の台本を持つ
+NODE_PROCESS_NAMES = ("node", "node.exe")
+
+
+def is_claude_process(proc):
+    """psutil.Process が claude の本体か（ネイティブの claude.exe と、npm で入れた node の claude）。
+
+    プロセス名に claude を含むか、node で台本（node の旗の後の最初の引数）が claude-code のパッケージの中・
+    bin の claude（claude・claude.js）のもの。node の判定でコマンドラインを読めなければ claude とみなさない。
+    """
+    try:
+        name = (proc.name() or "").lower()
+    except psutil.Error:
+        return False
+    if "claude" in name:
+        return True
+    if name not in NODE_PROCESS_NAMES:
+        return False
+    try:
+        argv = proc.cmdline()
+    except psutil.Error:
+        return False
+    return is_node_claude_cmdline(argv)
+
+
+def is_node_claude_cmdline(argv):
+    """node のコマンドラインが claude を動かしているか（台本のパスで見る）。"""
+    script = next((str(a) for a in argv[1:] if not str(a).startswith("-")), "")
+    text = script.replace("\\", "/").lower()
+    base = text.rsplit("/", 1)[-1]
+    return "/@anthropic-ai/claude-code/" in text or base in ("claude", "claude.js")
+
+
 def is_session_alive(session):
     """セッションのプロセスが生きているかを、pid の再利用も考慮して判定する。
 
     pid は使い回されるため、「pid が存在する」だけでは足りない。
-    プロセス名と開始時刻の一致まで確認する。
+    claude の本体か（is_claude_process）と開始時刻の一致まで確認する。
     """
     pid = session.get("pid")
     if not pid:
         return False
     try:
         proc = psutil.Process(int(pid))
-        if "claude" not in (proc.name() or "").lower():
+        if not is_claude_process(proc):
             return False
         started_at = session.get("startedAt")
         if started_at:
@@ -1619,8 +1696,9 @@ def validate_resume_target(cwd, session_id, ignore_pid=None):
 
 # --- 起動した子の台帳 -------------------------------------------------------
 
-# 本アプリの状態を置くフォルダ（AppData の外。TASK_LAUNCH_DIR の注記を参照）
-APP_STATE_DIR = os.path.join(accounts.USER_DIR, ".claude-web-app")
+# 本アプリの状態を置くフォルダ（AppData の外。TASK_LAUNCH_DIR の注記を参照）。
+# app_state が決める（試しで向け先が無ければ読み込みの時点で止まる・2026-11-15）
+APP_STATE_DIR = app_state.STATE_DIR
 
 # ログイン更新（relogin_manager）が claude を起こす専用フォルダ。ここで動く claude は
 # 一覧・送信・取り込み・一斉指示の対象から外す（is_relogin_session）
@@ -1783,7 +1861,8 @@ def default_paste_preamble():
     空文字を書けば既定で前置きを付けない。読めないときは DEFAULT_PASTE_PREAMBLE。
     """
     try:
-        with open(INBOX_SETTINGS_FILE, "r", encoding="utf-8") as f:
+        # BOM 付きの settings.json も読む（ほかの読み手と同じ utf-8-sig・2026-11-15）
+        with open(INBOX_SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return DEFAULT_PASTE_PREAMBLE
@@ -1802,6 +1881,16 @@ STATE_POLL_SEC = 0.3
 # 同じ相手へ同時に送らないための鍵（pid ごと）
 _send_locks = {}
 _send_locks_guard = threading.Lock()
+
+
+def multiline_send_text(text):
+    """改行を保った本文（各行の行末の空白と、前後の空行を落とす）。検証は normalize_send_text。"""
+    lines = [line.rstrip() for line in (text or "").splitlines()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
 
 
 def normalize_send_text(text):
@@ -1875,8 +1964,19 @@ def check_input_area(pid):
     _run_input_sender(pid, "", check_only=True)
 
 
-def _run_input_sender(pid, text, prefix=None, keep_draft=False, check_only=False):
+def _run_input_sender(
+    pid,
+    text,
+    prefix=None,
+    keep_draft=False,
+    check_only=False,
+    answer=None,
+    expect=None,
+):
     """送り手を相手と同じ Windows セッションで走らせ、結果を返す。
+
+    answer（"yes" / "no"）を渡すと、本文の代わりに許可の確認へ1キーで答える
+    （session_input_sender.answer_prompt・会話の画面の「はい／いいえ」）。
 
     別の Windows セッションからの AttachConsole はアクセス拒否（エラー5）に
     なるため（2026-09-30 実測）、相手が本アプリと違うセッションにいるときは
@@ -1904,6 +2004,9 @@ def _run_input_sender(pid, text, prefix=None, keep_draft=False, check_only=False
                     "prefix": prefix or "",
                     "keep_draft": bool(keep_draft),
                     "check_only": bool(check_only),
+                    "answer": answer or "",
+                    # 答えのとき、画面の確認と照らす道具の目印（{name, needle}）
+                    "expect": expect,
                     "response": response_path,
                 },
                 f,
@@ -1955,7 +2058,12 @@ def _run_input_sender(pid, text, prefix=None, keep_draft=False, check_only=False
         )
         if response.get("code") == "draft_present":
             raise SessionDraftError(message)
-        raise SessionError(message)
+        error = SessionError(message)
+        # 呼び手が種類で分けられるように（会話の画面の答えの no_dialog 等）
+        error.code = response.get("code")
+        raise error
+    # 送り手の結果（答えのとき当たった tool_use_id・check のとき画面を読んだ結果）
+    return response
 
 
 # 会話記録との照合に使う本文の先頭の文字数。全文で照合すると、長い本文
@@ -1987,7 +2095,8 @@ def _transcript_has_prompt(session_id, text, offsets=None):
     offsets（送る前の大きさ）より後ろだけを見るので、同じ本文を続けて送っても
     前回の分と取り違えない。照合は本文の先頭 TRANSCRIPT_MATCH_CHARS 字で行う。
     """
-    head = text[:TRANSCRIPT_MATCH_CHARS]
+    # 改行を保った本文（受け箱・会話の画面）は1行目だけで照らす（改行の記録のされ方に左右されない）
+    head = text.split("\n", 1)[0][:TRANSCRIPT_MATCH_CHARS]
     needle = json.dumps(head, ensure_ascii=False)[1:-1].encode("utf-8")
     offsets = offsets or {}
     for path in _transcript_paths(session_id):
@@ -2062,7 +2171,8 @@ def inbox_enabled():
     if _inbox_settings_cache["mtime"] != mtime:
         enabled = True
         try:
-            with open(INBOX_SETTINGS_FILE, "r", encoding="utf-8") as f:
+            # BOM 付きの settings.json も読む（ほかの読み手と同じ utf-8-sig）
+            with open(INBOX_SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             # JSON の false だけで止める（"false" のような文字列は既定のまま）
             enabled = not (
@@ -2484,8 +2594,13 @@ def send_to_session(
     allow_unmanaged=False,
     discard_draft=False,
     protect_draft=False,
+    keep_newlines=False,
 ):
     """稼働中のセッションへ、/clear と本文を送る（プロセスは止めない）。
+
+    keep_newlines（会話の画面・2026-11-15）: 受け箱で渡すときだけ本文の改行を保つ
+    （mod の $.prompt.submit は文字列をそのまま1つの発言にする）。打鍵では Enter が送信になるため、
+    今までどおり改行を空白にした1行で打ち、応答の newlines_collapsed を真にする。
 
     既定では本アプリが起こした子（台帳にあるもの）だけに送る。allow_unmanaged を
     明示したときだけ、台帳に無い相手（ターミナルで人が起こしたもの等）にも送る。
@@ -2540,6 +2655,14 @@ def send_to_session(
     if not clear and not body:
         raise SessionError("clear か本文（text）のどちらかを指定してください")
     prefix = paste_prefix_for(body, preamble)
+    # 受け箱で渡すときの本文（改行を保つ指定が無ければ1行の本文と同じ）
+    inbox_body = body
+    if keep_newlines and body:
+        inbox_body = multiline_send_text(text)
+        if len(inbox_body) > SEND_TEXT_MAX_LEN:
+            raise SessionError(
+                f"本文が長すぎます（{len(inbox_body)} 文字。上限 {SEND_TEXT_MAX_LEN}）"
+            )
 
     state = _read_state(pid)
     # ログイン用の claude には送らない（画面に認証コードが映りうるため）
@@ -2591,7 +2714,7 @@ def send_to_session(
                 pid,
                 session_id_before,
                 clear,
-                body,
+                inbox_body,
                 draft_mode_for(managed, discard_draft, protect_draft),
                 directory=alive_at[1],
             )
@@ -2677,6 +2800,10 @@ def send_to_session(
         "via": via,
         # mod が居るのに受け取らず打鍵で送ったときの理由（mod が壊れていないかの手がかり）
         "inbox_fallback": inbox_fallback,
+        # 改行を保つ指定だったが、打鍵で送ったため改行を空白にした（画面が知らせる）
+        "newlines_collapsed": bool(
+            keep_newlines and body and via == "console" and "\n" in inbox_body
+        ),
         "session_id_before": session_id_before,
         "session_id_after": state.get("sessionId"),
         "bridge_session_id": state.get("bridgeSessionId"),
@@ -2685,6 +2812,101 @@ def send_to_session(
         "bridge_unchanged": (
             None if not bridge_before else state.get("bridgeSessionId") == bridge_before
         ),
+        "elapsed_sec": round(time.time() - started, 2),
+    }
+
+
+# --- 許可の確認への答え（会話の画面・2026-11-15） -----------------------------
+
+# 答えを打った後、確認が閉じた（状態が waiting でなくなった・待っていた道具が変わった）かを見る時間（秒）
+ANSWER_CONFIRM_TIMEOUT_SEC = 10
+
+
+class SessionAnswerMismatch(SessionError):
+    """答えようとした確認が、いま出ている確認と違う（もう閉じた・別の道具になった）。何も打っていない。"""
+
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+
+
+def answer_prompt(pid, answer, verify, allow_unmanaged=False):
+    """許可の確認に「はい（1）」か「いいえ（Esc）」で答える。
+
+    打つ直前（同じ相手への送信の鍵を取った後）に verify(state) を呼び、いま出ている確認が
+    画面で見たものと同じかを確かめる（違えば verify が SessionAnswerMismatch を投げ、何も打たない）。
+    verify は送り手が画面の確認の文と照らす目印（{name, needle}）を返す。送り手は画面にそれが
+    無ければ打たずに mismatch で返す（照らしの後に別の確認へ入れ替わった形も塞ぐ）。
+    打った後は、状態が waiting でなくなるか verify が通らなくなる（＝その確認が閉じた）のを
+    ANSWER_CONFIRM_TIMEOUT_SEC 秒まで待ち、閉じたかを confirmed で返す（閉じなくても失敗にはしない。
+    続けて別の道具の確認が出ることがあるため）。
+
+    answer が "check" なら何も打たず、送り手が画面を読んだ結果（箱・当たった道具・「1.」の文）を
+    check で返す（本物の許可待ちで判定を確かめるため・評価3周目 H1。確認が閉じるのは待たない）。
+
+    Args:
+        answer: "yes" / "no" / "check"
+        verify: state（状態ファイルの中身）を受けて、違えば SessionAnswerMismatch を投げる関数
+        allow_unmanaged: 台帳に無い相手にも答える（画面で相手を確かめたとき）
+
+    Returns:
+        dict: pid / answer / matched（答えた tool_use_id）/ confirmed / status_after / elapsed_sec
+        （check のときは pid / answer / check）
+
+    Raises:
+        SessionNotManagedError / SessionBusyError / SessionAnswerMismatch / SessionError
+    """
+    started = time.time()
+    if answer not in ("yes", "no", "check"):
+        raise SessionError("答えは yes か no にしてください")
+    pid = int(pid)
+    state = _read_state(pid)
+    if not state or not is_session_alive(state) or is_relogin_session(state):
+        raise SessionError(f"稼働中のセッションが見つかりません: pid={pid}")
+    if not is_launched_by_app(pid) and not allow_unmanaged:
+        raise SessionNotManagedError(
+            f"このアプリが起動したセッションではないため答えられません: pid={pid}"
+        )
+    lock = _acquire_send_lock(pid)
+    if lock is None:
+        raise SessionBusyError(f"このセッションへの別の送信が進行中です: pid={pid}")
+    try:
+        # 打つ直前にもう一度読む（鍵を待つ間・画面で押すまでの間に確認が閉じたかもしれない）
+        state = _read_state(pid)
+        if not state or not is_session_alive(state):
+            raise SessionError(f"稼働中のセッションが見つかりません: pid={pid}")
+        expect = verify(state)
+        try:
+            response = _run_input_sender(pid, "", answer=answer, expect=expect)
+        except SessionError as e:
+            if getattr(e, "code", None) in ("mismatch", "not_plain_yes"):
+                # 送り手が画面を見て断った（何も打っていない）
+                raise SessionAnswerMismatch(str(e), e.code)
+            raise
+        sent = (response or {}).get("result") if isinstance(response, dict) else None
+        if answer == "check":
+            return {"pid": pid, "answer": answer, "check": sent}
+        matched = (sent or {}).get("matched")
+
+        def closed(s):
+            if s.get("status") != "waiting":
+                return True
+            try:
+                verify(s)
+            except SessionAnswerMismatch:
+                return True
+            return False
+
+        after = _wait_state(pid, closed, ANSWER_CONFIRM_TIMEOUT_SEC)
+    finally:
+        lock.release()
+    latest = after or _read_state(pid) or {}
+    return {
+        "pid": pid,
+        "answer": answer,
+        "matched": matched,
+        "confirmed": bool(after),
+        "status_after": latest.get("status"),
         "elapsed_sec": round(time.time() - started, 2),
     }
 

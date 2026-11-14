@@ -295,6 +295,14 @@ class TestDecide(unittest.TestCase):
         )
 
     def test_trigger_text_with_background(self):
+        # 道具と Python のパスを短く固定する（深いフォルダに置くと文が長すぎて短い形へ落ち、
+        # 裏の仕事の一文の形が変わる・公開の木を scratchpad の下で走らせて落ちた 2026-11-15）
+        patcher = mock.patch.object(ac, "REQUEST_TOOL", "C:/app/request_self_clear.py")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        python_patcher = mock.patch.object(ac.sys, "executable", "C:/py/python.exe")
+        python_patcher.start()
+        self.addCleanup(python_patcher.stop)
         plain = ac.trigger_text(5002)
         text = ac.trigger_text(5002, background=2)
         # 先頭（照合に使う）は変えず、末尾に裏の仕事の一文を足す
@@ -1115,6 +1123,9 @@ class _Base(unittest.TestCase):
             mock.patch.object(sm, "_transcript_has_prompt", return_value=False),
             # 予約の直近の結果（見回りが毎回読む）。ほかの試験の残りを持ち込まない
             mock.patch.object(sc, "_recent", []),
+            # 依頼の文の長さを置き場に依らせない（深いフォルダだと短い形へ落ちる・2026-11-15）
+            mock.patch.object(ac, "REQUEST_TOOL", "C:/app/request_self_clear.py"),
+            mock.patch.object(ac.sys, "executable", "C:/py/python.exe"),
         ]
         for p in patches:
             p.start()
@@ -1317,7 +1328,9 @@ class TestTick(_Base):
         self.assertEqual(len(hits), 1)
         args, kwargs = self.sender.call_args
         self.assertEqual(args, (4242,))
-        self.assertEqual(kwargs["text"], ac.trigger_text(5098))
+        # 引き継ぎの置き場は子の会話のフォルダ直下の NOW.md（文に絶対パスで書く）
+        self.assertEqual(kwargs["text"], ac.trigger_text(5098, cwd="C:/work/child"))
+        self.assertIn("--handoff C:/work/child/NOW.md", kwargs["text"])
         self.assertTrue(kwargs["protect_draft"])
         expected = sc.auto_expectations()
         self.assertEqual(
@@ -1610,7 +1623,10 @@ class TestRetryAfterReservation(_Base):
         hits = self.auto.tick([shell], ON, NOW)
         self.assertEqual([h["rule"] for h in hits], ["size"])
         text = self.sender.call_args.kwargs["text"]
-        self.assertEqual(text, ac.trigger_text(self.auto.config["port"], background=1))
+        self.assertEqual(
+            text,
+            ac.trigger_text(self.auto.config["port"], background=1, cwd=shell["cwd"]),
+        )
         self.assertIn("1件走っているとみています", text)
         # 起こし直し（プロセスを止める）は裏の仕事を切るので止める
         self.assertIn(

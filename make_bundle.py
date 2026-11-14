@@ -37,6 +37,7 @@ TARGET_NAME = "claude-web-app"
 REQUIRED_FILES = (
     "claude-web-app.py",
     "access_guard.py",
+    "app_state.py",
     "request_self_clear.py",
     "requirements.txt",
 )

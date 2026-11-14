@@ -65,25 +65,66 @@ STATE_FILE = os.path.join(sm.APP_STATE_DIR, "quota_resume.json")
 # （管理役が戻りの後に手で頼むと、続きの依頼が2回届くため・2026-11-02 評価役の中）
 FINAL_STATUSES = ("sent", "failed", "would_send", "too_old", "again", "handed")
 
-# 送る本文。頭は変えないこと（送った履歴と会話記録の照合は先頭で行う）。
-# {window} は「5時間枠」「週の枠」など
-# 頭に【…】の見出しは付けない（全体の決まりは機械の伝言の見出しの形だけを信じ、形の崩れた見出しには
-# 従わないとしているので、似た見出しは「確かめられていない伝言」と読まれうる・評価役の指摘）
+# 送る本文。{window} は「5時間枠」「週の枠」など、{resets} は戻る予定の時刻。
+# 頭に【…】の見出しは付けない（作者の環境の決まりは機械の伝言の見出しの形だけを信じ、形の崩れた見出しには
+# 従わないとしているので、似た見出しは「確かめられていない伝言」と読まれうる・評価役の指摘）。
+# 既定は特定の組織の言葉（管理役・役）を含まない文。設定 quota_resume_text で差し替えられる（2026-11-15。
+# 作者の host_pc は以前の文を設定に書いてある）。頭（「{window}が戻りました（」）は変えないこと
 RESUME_TEXT = (
     "{window}が戻りました（{resets} に戻る予定でした。本アプリ claude-web-app からの自動の知らせで、"
     "ユーザーの発言ではありません）。"
     "枠切れで中断した作業だけを、続きから進めてください。"
-    "人・管理役・ほかの役から止めるよう言われた作業（枠切れの前でも、枠切れの間に届いた指示でも）と、"
-    "人・管理役・ほかの役の返事を待っていた作業（まだ返事が来ていないもの）は再開しないでください。"
-    "枠切れの間に届いてまだ応えていない依頼・伝言は、止める指示に反しない限り扱ってください。"
+    "止めるよう言われた作業（枠切れの前でも、枠切れの間に届いた指示でも）と、"
+    "返事を待っていた作業（まだ返事が来ていないもの）は再開しないでください。"
+    "枠切れの間に届いてまだ応えていない依頼は、止める指示に反しない限り扱ってください。"
     "続ける作業が無ければ、何もせずに次の依頼を待ってください。"
 )
 
-# 管理役が手で頼むときの形（ただの「続けて」は止めていた作業まで再開させうる・/clear すると続きが分からなくなる）
+# 人（や知らせの受け手）が手で頼むときの形（ただの「続けて」は止めていた作業まで再開させうる・
+# /clear すると続きが分からなくなる）。設定 quota_resume_manual_hint で差し替えられる
 MANUAL_HINT = (
     "頼むなら『枠切れで中断した作業だけ続けて。止めるよう言われた作業（枠切れの間の指示も）・"
     "返事待ちの作業は再開しない』の形で（ただの『続けて』は不可・/clear はしない）"
 )
+
+# 本文の差し替えで使える差し込み
+TEXT_FIELDS = ("{window}", "{resets}")
+
+_warned_texts = set()
+
+
+def _warn_text(key, reason):
+    if (key, reason) in _warned_texts:
+        return
+    _warned_texts.add((key, reason))
+    safe_console.say(
+        f"[QuotaResume] 設定の {key} が使えません（{reason}）。組み込みの文を使います",
+        flush=True,
+    )
+
+
+def _setting_text(settings, key, default, fields=()):
+    """設定の文（無い・空・使えなければ default）。fields 以外の {…} の差し込みは使えない文として退ける。"""
+    value = (settings or {}).get(key)
+    if value in (None, ""):
+        return default
+    if not isinstance(value, str) or not value.strip():
+        _warn_text(key, "文字列でない")
+        return default
+    try:
+        value.format(**{f.strip("{}"): "" for f in fields})
+    except (KeyError, IndexError, ValueError) as e:
+        _warn_text(key, f"差し込みは {'・'.join(fields) or 'ありません'} だけ: {e}")
+        return default
+    return value
+
+
+def manual_hint(settings=None):
+    """手で頼むときの形（設定 quota_resume_manual_hint・無ければ MANUAL_HINT）。"""
+    if settings is None:
+        settings = accounts._read_settings()
+    return _setting_text(settings, "quota_resume_manual_hint", MANUAL_HINT)
+
 
 # 同じ戻りの時刻へ頼んだのにまた枠切れ（戻りの時刻を過ぎても同じ枠がまだ戻っていなかった）のとき、
 # もう1回だけ送るまでの間（秒）。2回頼んでも駄目なら諦める（積もるのは最大2通）
@@ -91,9 +132,12 @@ AGAIN_RETRY_SEC = 30 * 60
 AGAIN_MAX_SENDS = 2
 
 
-def resume_text(stop):
-    """送る本文（どの枠が・いつ戻ったか入り）。"""
-    return RESUME_TEXT.format(
+def resume_text(stop, settings=None):
+    """送る本文（どの枠が・いつ戻ったか入り）。設定 quota_resume_text があればそれ（settings を省くと読む）。"""
+    if settings is None:
+        settings = accounts._read_settings()
+    template = _setting_text(settings, "quota_resume_text", RESUME_TEXT, TEXT_FIELDS)
+    return template.format(
         window=stop.get("window_label") or "利用の上限",
         resets=stop.get("resets_at") or "予定の時刻",
     )
@@ -157,6 +201,9 @@ class QuotaResume:
         self._recent = []
         self._last_tick = None
         self._mode = DEFAULT_MODE
+        # 手で頼むときの形（見回りのたびに設定から読み直す）
+        self._hint = MANUAL_HINT
+        self._settings = {}
 
     # --- 記録 ---
 
@@ -249,7 +296,7 @@ class QuotaResume:
             stop_key(session.get("session_id"), stop) + "|not_idle",
             f"{who}の{stop.get('window_label')}は {stop.get('resets_at')} に戻ったが、"
             f"戻ってから {minutes} 分、入力待ちにならず（いまの状態 {session.get('status')}）本アプリは続きを頼めていない。"
-            f"入力待ちになれば頼む（6時間を過ぎたら頼まない）。固まっているなら手で確かめて。{MANUAL_HINT}",
+            f"入力待ちになれば頼む（6時間を過ぎたら頼まない）。固まっているなら手で確かめて。{self._hint}",
         )
         return True
 
@@ -259,6 +306,8 @@ class QuotaResume:
         """1回の見回り。送った（dry_run なら当たった）件数を返す。"""
         now = time.time() if now is None else now
         self._mode = mode_of(settings)
+        self._settings = settings if isinstance(settings, dict) else {}
+        self._hint = manual_hint(self._settings)
         self._last_tick = _now_text()
         if self._mode == "off":
             return 0
@@ -268,6 +317,9 @@ class QuotaResume:
             if (session.get("kind") or "interactive") != "interactive":
                 continue
             if sm.is_relogin_session(session):
+                continue
+            if not accounts.feature_enabled(session.get("account"), "quota_resume"):
+                # サブスクリプションでない方式（API キー等）には枠が無い（頼まない）
                 continue
             session_id = session.get("session_id")
             if not session_id:
@@ -353,7 +405,7 @@ class QuotaResume:
                             "quota_gave_up",
                             resets_key,
                             f"{who}の{stop.get('window_label')}は {stop.get('resets_at')} に戻ったが、"
-                            f"6時間を過ぎたので本アプリは続きを頼まない。止まったまま。{MANUAL_HINT}",
+                            f"6時間を過ぎたので本アプリは続きを頼まない。止まったまま。{self._hint}",
                         )
                 elif why == "not_idle" and self._mode == "on":
                     # dry_run では頼まない（見つけたときに「試しなので頼まない」と知らせ済み）ので、
@@ -374,7 +426,7 @@ class QuotaResume:
                     resets_key + "|again",
                     f"{who}へ{stop.get('window_label')}が戻ったと続きを {sent_before} 回頼んだが、"
                     f"戻りの時刻（{stop.get('resets_at')}）を過ぎても同じ枠がまだ戻っていなかった。"
-                    f"本アプリはもう頼まない。止まったまま。{MANUAL_HINT}",
+                    f"本アプリはもう頼まない。止まったまま。{self._hint}",
                 )
                 continue
             if sent_before and not record.get("again_wait_until"):
@@ -401,7 +453,7 @@ class QuotaResume:
                     "quota_gave_up",
                     resets_key,
                     f"{who}の{stop.get('window_label')}は {stop.get('resets_at')} に戻ったが、"
-                    f"試しの設定（quota_resume_mode=dry_run）なので本アプリは（これ以上）続きを頼まない。止まったまま。{MANUAL_HINT}",
+                    f"試しの設定（quota_resume_mode=dry_run）なので本アプリは（これ以上）続きを頼まない。止まったまま。{self._hint}",
                 )
                 count += 1
                 continue
@@ -417,17 +469,17 @@ class QuotaResume:
         """本アプリが頼まない形なら、管理役への知らせの後半（手で頼む形）。頼む形なら空。"""
         resets = stop.get("resets_at_epoch")
         if not isinstance(resets, (int, float)):
-            return "戻る時刻が分からないので本アプリは頼まない。" + MANUAL_HINT
+            return "戻る時刻が分からないので本アプリは頼まない。" + self._hint
         when = f"戻り {stop.get('resets_at')}。"
         if self._mode != "on":
             return (
                 when
                 + f"試しの設定（quota_resume_mode={self._mode}）なので本アプリは頼まない。"
-                + MANUAL_HINT
+                + self._hint
             )
         if now - resets > MAX_AGE_SEC:
             # 本アプリが止まっていた等で、見つけたときには6時間を過ぎていた
-            return when + "6時間を過ぎていたので本アプリは頼まない。" + MANUAL_HINT
+            return when + "6時間を過ぎていたので本アプリは頼まない。" + self._hint
         return ""
 
     def _handed_before(self, session_id, stop):
@@ -457,7 +509,7 @@ class QuotaResume:
     def _send(self, session, stop, record, key, now):
         pid = session.get("pid")
         session_id = session.get("session_id")
-        text = resume_text(stop)
+        text = resume_text(stop, self._settings)
         target = None
         offsets = {}
         try:
@@ -535,7 +587,7 @@ class QuotaResume:
                 "quota_resume_failed",
                 key,
                 f"{label}（pid {session.get('pid')}）へ枠が戻った知らせを {record['attempts']} 回"
-                f"送れなかった（{reason}）。止まったまま。" + MANUAL_HINT,
+                f"送れなかった（{reason}）。止まったまま。" + self._hint,
             )
         else:
             record["next_try_epoch"] = now + RETRY_SEC * record["attempts"]

@@ -15,11 +15,11 @@ import re
 import threading
 from datetime import datetime
 
-import accounts
+import app_state
 import safe_console
 
-# 本家のユーザーのフォルダは既知フォルダから取る（session_manager と同じ・accounts.real_user_dir）
-APP_STATE_DIR = os.path.join(accounts.USER_DIR, ".claude-web-app")
+# 置き場は app_state が決める（session_manager と同じ。試しは一時フォルダ・本番は ~/.claude-web-app）
+APP_STATE_DIR = app_state.STATE_DIR
 HISTORY_FILE = os.path.join(APP_STATE_DIR, "send_history.jsonl")
 
 # 残す本文の長さ（字数）
@@ -43,6 +43,7 @@ KIND_LABELS = {
     "broadcast": "一斉指示",
     "machine": "機械からの伝言",
     "quota_resume": "枠が戻った知らせ",
+    "answer": "許可への答え",
 }
 
 # 1件を書くたびに呼ぶ関数（entry を受ける）。管理役への知らせ（liaison.py）が送れなかった件を拾う
@@ -59,6 +60,9 @@ _SECRET_SEP = r"[\"']?\s*(?:[:=：＝]|(?<=パスワード)は)\s*"
 
 # 伏せる秘密の形。値の部分だけを [伏せ字] にする
 SECRET_PATTERNS = [
+    # PEM の塊（秘密鍵・証明書。会話の画面の道具の結果に出うる・2026-11-15 評価1周目 M4）。
+    # 見出しと終わりの行は残し、中身だけを伏せる。終わりが無い（切れた）塊は見出しの後ろを全部伏せる
+    re.compile(r"(-----BEGIN [A-Z0-9 ]+-----)[\s\S]+?(-----END [A-Z0-9 ]+-----|\Z)"),
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
     # OpenAI 形式（sk-proj-… のようにハイフン・下線を含む）
     re.compile(r"sk-[A-Za-z0-9_\-]{20,}"),

@@ -1,11 +1,12 @@
 # claude-web-app
 
-**Windows で動く Claude Code のセッションを、スマホのブラウザから建てる・見る・区切るための小さな管理アプリ。**
+**Windows で動く Claude Code のセッションを、スマホのブラウザから建てる・見る・話す・区切るための小さな管理アプリ。**
 
 Claude Code（`claude` CLI）を子プロセスとして起動し、`~/.claude/sessions/` と会話の記録を読んで一覧にします。
-API キーは使いません。いつもの `claude` のログイン（サブスクリプション）のまま動きます。
+既定はいつもの `claude` のログイン（claude.ai のサブスクリプション）のまま動きます。設定で **API キー・Amazon Bedrock・Google Vertex AI** の方式にも切り替えられ、
+その方式で使えない機能（ログイン更新・枠の%など）は画面から隠れます（下の「方式ごとに使える機能」）。
 
-## できること（売りの3つ）
+## できること
 
 ### 1. 外から `/clear` と次の指示を打てる
 動いているセッションへ、スマホから **`/clear` と本文**（次の作業の指示）を送れます。プロセスは止めず、
@@ -14,12 +15,15 @@ API キーは使いません。いつもの `claude` のログイン（サブス
 - 人が入力欄に書きかけていれば、消さずに断る（台帳に無い相手のとき）。
 - 作業中なら断る（入力待ちになるまで待つ指定もできる）。
 - セッションが自分で「この作業が済んだら区切って、引き継ぎ書を読ませて」と予約できる（`request_self_clear.py`）。
+  区切りの依頼の文は自己完結していて、利用者の CLAUDE.md に特別な習慣を書かなくても区切れます。引き継ぎ書の名前は `handoff_file`（既定 `NOW.md`）。
+  セッションの中からは `python <このアプリのフォルダ>/request_self_clear.py` を打ちます（作業フォルダ直下の引き継ぎ書を読ませる。`--handoff <パス>` で替えられる。ポートは `config/settings.json` から読む）。
+- 会話が長くなったセッションを自動で区切ることもできます（`auto_clear_mode`。既定は当たりを記録するだけの `dry_run`）。
 - 任意で、Claude Code の mod `web-app-inbox`（`docs/web-app-inbox-mod/`）を入れると、キー入力ではなく
   Claude Code の公式の口（`$.command.run` / `$.prompt.submit`）で渡す。入れなくても動く（下の「mod web-app-inbox」）。
 
 ### 2. 名前を決めてローカルのセッションを建てられる
-プロジェクト（作業フォルダ）を選び、**セッション名**を付けて `claude` を起こします。名前はプロジェクト名から自動で付けることもできます
-（ローカルの ollama を使う。無ければ日時の名前）。過去の会話を選んで `--resume` で続きから再開することもできます。
+プロジェクト（作業フォルダ）を選び、**セッション名**を付けて `claude` を起こします。新しい作業場の名前は最初の指示から自動で付けることもできます
+（既定はヘッドレスの `claude -p` で haiku に付けさせる。ローカルの ollama も選べ、並べて書けば順に試す。駄目なら日時の名前）。過去の会話を選んで `--resume` で続きから再開することもできます。
 Claude Code 側で Remote Control を有効にしていれば、起こしたセッションは claude.ai にも出るので、続きはスマホの claude.ai でも操作できます。
 
 ### 3. Windows のセッション番号・権限・モデルを自由に選んで建てられる
@@ -37,13 +41,37 @@ Claude Code 側で Remote Control を有効にしていれば、起こしたセ�
 - セッション **0** と権限の **管理者** は、このアプリ自身を**管理者で動かしたときだけ**使えます（セッション0のタスクの登録に管理者が要るため）。普通の権限で動かすと、選んでも断られます。
 - セッション **1** は、その PC にデスクトップでログオンしている利用者の画面の側です（リモートデスクトップや複数の利用者が同時にログオンしている PC は想定していません）。
 
-ほかに: 全セッションへの一斉指示・対応待ち（許可待ち）の印・今週の使用量・送った履歴・停止。
+動いているセッションの設定は、一覧の「設定」から後で変えられます。アカウント・起動先・権限・モード・モデル・考える量を選び直すと、
+セッションを止めて**同じ会話の続き**（`--resume`）を新しい設定で起こし直します（作業中・許可待ち・人の書きかけがあれば、断るか確かめを挟みます）。
+
+### 4. 一覧で枠・文脈・最後の動きが分かる
+- 各行に、最後に人が送った時刻と最後に応答した時刻、**文脈の%の棒**（会話の長さ ÷ モデルの文脈の上限）。
+- 上の帯に、アカウントごとの使用枠（5時間枠・週の枠）の%とリセットの時刻（サブスクリプションで、取り元を設定したとき）。
+- 並べ替え（最終更新・作成・名前・状態・アカウント）とグループ化（状態・フォルダ・アカウント）。選んだ形はその端末に覚えます。
+
+### 5. ブラウザで会話する（`/chat/<pid>`）
+- 会話の記録を読んで、発言・応答・道具の使用（畳める）を1秒ごとに追いかけて出します。アプリは会話を持たない（claude の会話の記録が正）ので、
+  方式に依らず使え、このアプリを起動し直しても会話は切れません。
+- 下の欄から送れます。作業中なら「終わったら送る」として持ち、入力待ちになったら送ります（この画面を開いている間だけ）。
+- 許可待ち（道具の実行の確認）には「はい（1）」「いいえ（Esc）」で答えられます。打つ直前に、画面に出ている確認が帯で見せた道具と同じかを
+  照らし、違えば打ちません。サブエージェントの中かもしれない確認・計画の承認・選択の質問・裏の仕事が走っている間は答えず、「PC か claude.ai の画面で答えて」と出します。
+- 右の欄（スマホでは上）に文脈の%・最後の動き・アカウントの枠・走っている裏の仕事・`/clear` のボタン。
+
+### 6. ファイラーとメモ帳（`/files/<pid>`）
+- そのセッションの作業フォルダの中を一覧にします（隠しファイル・`.git`・`.gitignore` で無視されるものも出す）。外を指すリンクやパスは開きません。
+- 文字のファイルを開いて編集・保存できます。文字コード（UTF-8・BOM 付き UTF-8・cp932）と改行（CRLF/LF）は元のまま保ちます。
+  開いた後にほかで書き換えられていれば上書きせず、「読み直す」か「別名で保存」を選ばせます。置き換える前の版はアプリの置き場に控えます（1ファイル20版まで）。
+- ファイル・フォルダの新規作成と画像の表示ができます。**削除と改名は作っていません。**
+- メモ帳は作業場ごとに1枚（作業フォルダには書かず、アプリの置き場に置く）。「子へ送る」で選んだ部分をセッションへ送れます。
+
+ほかに: 全セッションへの一斉指示・対応待ち（許可待ち）の印・今週の使用量（推定額）・送った履歴・停止。
 
 ## 動く環境
 
 - Windows 10/11（ConPTY・タスクスケジューラ・コンソールの API を使うため Windows 専用）
 - Python 3.12 以上
-- Claude Code（`claude` CLI）がログイン済みで PATH にあること
+- Claude Code（`claude` CLI）が PATH にあり、使う方式で1度ログインか設定を済ませてあること（サブスクリプションならログイン、API キー・Bedrock・Vertex ならその環境変数）
+- Linux・Mac では動きません（起動・一覧・送信が Windows の API に依るため）
 - スマホから使うなら [Tailscale](https://tailscale.com/) などの閉じた網（**インターネットへは出さないこと**）
 
 ## 入れ方
@@ -98,6 +126,10 @@ python -m venv .venv
    使うときは、送り手ごとに `auth_token` とは別の合言葉（16文字以上）を作り、`sources` には送り手の機械を1台ずつ `/32` で書きます。
    `sources` の機械は `allowed_networks` の外でもこの口だけは通り、逆にその機械からは画面とほかの API が使えなくなります（広い範囲を書くと自分のスマホも締め出されます）。ファイアウォールでもその IP を開けてください。
 8. **`liaison` の `tool` は空のままにしてください。** 指したファイルを Python のモジュールとして**このアプリのプロセスの中に読み込んで**呼び出す、作者の環境専用の連携です（公開の版には対応する道具が入っていません）。信頼できないファイルを指すと、そのコードがこのアプリの権限で動きます。
+9. **ファイラーは、開ける人に作業フォルダのファイルを読ませ・書かせます**（このアプリが起こしていないセッションの作業フォルダも）。`.env` などの秘密も読めます。
+   `filer_extra_roots` に広いフォルダ（ドライブ全体・ホーム）を書かないでください。会話の画面は道具の結果を表示します（よくある鍵の形は伏せますが、すべては伏せられません）。
+10. **API キーを `config/settings.json` の `env` に書くと平文で残ります。** すべてのアカウントが API キーの方式なら、Windows の利用者の環境変数に置いてください（方式を混ぜるときの注意は下の「方式ごとに使える機能」）。
+    本アプリは `env` の値を画面・API・ログ・送った履歴に出しません（名前だけ）。
 
 ## 設定（`config/settings.json`）
 
@@ -115,10 +147,22 @@ python -m venv .venv
 | `developing_dir` ★ | `""` | 開発中のプロジェクトの親フォルダ。`~` と環境変数を使える。空ならその置き場は使わない（例の `~/work/developing` は書く例） |
 | `working_dir` ★ | `""` | 運用中のプロジェクトの親フォルダ（同上） |
 | `project_root` | `developing/claude-web-app` | 一時フォルダの親のプロジェクトキー（上の「プロジェクトの置き場」） |
-| `auto_naming_enabled` | `true` | 名前の自動生成（ollama）を使うか |
-| `ollama_url`・`ollama_model`・`ollama_timeout` | `http://localhost:11434`・`qwen3.5:9b`・`60` | 名前の自動生成に使うローカルの LLM |
+| `claude_provider` | `subscription` | claude の使い方（方式）の既定: `subscription`／`api_key`／`bedrock`／`vertex`。アカウントの定義の `provider` が優先。使えない値は起動を止める（下の「方式ごとに使える機能」） |
+| `auto_naming_enabled` | `true` | 作業場の名前の自動生成を使うか。`false` なら方式に関わらず日時の名前 |
+| `naming_backend` | `"claude"` | 名前づけの方式: `"claude"`（ヘッドレスの `claude -p`）／`"ollama"`／`"off"`、または順番つきの並び（例 `["claude", "ollama"]`＝先が駄目なら次、どれも駄目なら日時の名前） |
+| `naming_claude_model`・`naming_timeout_sec` | `"haiku"`・`60` | claude で名前を付けるときのモデルと待ち時間（秒）。道具・MCP・フックを切った1往復で呼ぶ |
+| `ollama_url`・`ollama_model`・`ollama_timeout` | `http://localhost:11434`・`qwen3.5:9b`・`60` | `naming_backend` に `ollama` を入れたときのローカルの LLM |
 | `claude_exe` | `""` | `claude` の実行ファイル。空なら PATH から探す |
+| `remote_control` | `inherit` | 新しく起こすときの claude.ai のリンク: `inherit`（何も付けない＝claude のグローバル設定 `remoteControlAtStartup` に任せる）／`on`（`--remote-control` を付ける）／`off`。**claude の設定で Remote Control を常に有効にしていなければ `on` にする**。サブスクリプションでない方式には付けない |
+| `env_passthrough` | `[]` | `CLAUDE` で始まっても子へ残す環境変数の名前（既定では子セッションの印を継がないよう `CLAUDE` 始まりを落とす。方式の変数 `CLAUDE_CODE_USE_BEDROCK` 等はもともと残す） |
+| `handoff_file`・`handoff_fallback` | `"NOW.md"`・`"README.md"` | 区切った後に読ませる引き継ぎファイルの名前と、無いか空のときの後ろ盾（空で後ろ盾なし） |
+| `create_handoff_file` | `true` | 作業場を作るときに `handoff_file` の雛形を置くか |
 | `auto_clear_mode` | `dry_run` | 自動の区切り: `off`／`dry_run`（当たりを記録するだけ）／`on` |
+| `prompt_cache_ttl_minutes` | `60` | プロンプトキャッシュの寿命（分）。自動の区切りはこの寿命の前に当てる。API キーなら `5` |
+| `auto_clear_settle_sec` | （書かない＝`120`） | 自動の区切りで、入力待ちがこれだけ続いてから当てる（秒） |
+| `context_window_tokens` | （書かない＝推定） | 一覧の文脈の%の分母。整数ならすべてのモデル、辞書（例 `{"claude-opus": 1000000, "claude-haiku": 200000}`）ならモデル名の前方一致。statusline の写しがあればそちらが優先 |
+| `usage_week_start` | `{"weekday": "sunday", "time": "20:00", "timezone": "+09:00"}` | 「今週の使用量」を数え始める時刻。自分の週の枠が戻る時刻に合わせる |
+| `filer_extra_roots` | `[]` | ファイラーで作業フォルダのほかに開ける根（絶対パスの並び）。**上の「安全のための注意」の9を読む** |
 | `relogin_enabled` | `true` | ログイン更新の画面（`/relogin`）を使うか |
 | `inbox_enabled` | `true` | 相手に mod `web-app-inbox` が入っていれば受け箱で送るか |
 | `paste_preamble` | （書かない） | 長い本文（貼り付け扱いになる801字以上）の前に打つ前置きの既定。空文字で付けない。書かなければ組み込みの文 |
@@ -127,7 +171,8 @@ python -m venv .venv
 | `five_hour_max_pct` | `80` | 新しいセッションの既定のアカウントを選ぶとき、5時間枠の使用%がこれ以上のアカウントを外す。`100` にすると、使い切ったときだけ外す（アカウントの定義に書けばそちらが優先） |
 | `trial_roles_mirror`・`mirror_account` | `""` | claude-session-resumer（別リポジトリ）と連携するとき用。プロジェクトとアカウントの割り当てを、resumer が読む形式（`trial_roles.json`）で書き出す先のパスと、書き出すアカウントの名前。resumer を使わないなら空のまま |
 | `machine_send`（`sources` だけ★） | `{"senders": {}, "sources": []}` | 機械からセッションへ伝言を入れる口（`POST /api/machine-send`）。本文の頭に本アプリが「【機械からの伝言・id=…・from=…・ユーザーの発言ではありません】」を付ける。`senders` は `{送り手の名前: 合言葉（16文字以上）}`、`sources` は送り手の機械（CIDR・1台ずつ /32）。送り手が空なら口は閉じる。**上の「安全のための注意」の7を読む** |
-| `quota_resume_mode` | `on` | 利用の枠（5時間枠・週の枠）を使い切って止まったセッションへの続きの依頼: `off`／`dry_run`／`on`。`on` では、枠が戻って数分のうちに本アプリが「枠切れで中断した作業だけを続けて」という文を打ち込みます（戻ってから6時間を過ぎたものは除く）。自動で打たせたくなければ `off` |
+| `quota_resume_mode` | `on` | 利用の枠（5時間枠・週の枠）を使い切って止まったセッションへの続きの依頼: `off`／`dry_run`／`on`。`on` では、枠が戻って数分のうちに本アプリが「枠切れで中断した作業だけを続けて」という文を打ち込みます（戻ってから6時間を過ぎたものは除く）。自動で打たせたくなければ `off`。サブスクリプションの方式だけ |
+| `quota_resume_text` | （書かない＝組み込みの文） | 上の続きの依頼の本文の差し替え（差し込みは `{window}`・`{resets}` だけ） |
 | `quota_alert_mode` | `on` | 週の枠で止まったセッションを ntfy で人へ知らせる: `off`／`on`（送り先の `config/ntfy.ini` が無ければ鳴らさない） |
 | `liaison` | 使わない（`tool` が空） | 作者の環境専用の連携（**上の「安全のための注意」の8**）。`tool` は空のままにしてください。画面に出る「管理役」は、この連携の宛先（`to`）のことです |
 
@@ -135,6 +180,7 @@ python -m venv .venv
 
 - `accounts` の各要素は `name`（と画面に出す `label`）。既定のアカウントには `"main": true` を付け、置き場を書きません（`~/.claude` を使う）。
   ほかのアカウントには `config_dir`（`CLAUDE_CONFIG_DIR` に渡すフォルダ）と `home`（そのアカウントで起こすときの `HOME`・`USERPROFILE`）を書きます。どちらも実在するフォルダにしてください。
+  アカウントごとに方式 `provider` と、子へ足す環境変数 `env` も書けます（下の「方式ごとに使える機能」）。
   ```json
   "accounts": [
     {"name": "a", "label": "仕事用", "main": true},
@@ -148,13 +194,55 @@ python -m venv .venv
 - 枠を使い切ったセッションは一覧に ⛔ で出ます。枠が戻ったら続きを頼み（`quota_resume_mode`・5時間枠も週の枠も）、週の枠は止まった時点で ntfy でも知らせます（`quota_alert_mode`・戻りが最長7日先のため）。
 - `config/ntfy.ini`（git では追跡しません）の形: `[DEFAULT]` に `NTFY_SERVER`・`NTFY_TOPIC`（必須）、任意で `NTFY_TOKEN`・`NTFY_FALLBACK_SERVER`・`NTFY_FALLBACK_TOKEN`・`NTFY_TIMEOUT_SEC`。送るたびに読みます。
 
+## 方式ごとに使える機能
+
+| 機能 | subscription | api_key | bedrock | vertex |
+| --- | --- | --- | --- | --- |
+| 起動・一覧・停止・設定の変更・名前づけ・アカウントの移し・会話の画面・ファイラーとメモ帳 | ○ | ○ | ○ | ○ |
+| 子への送信・一斉指示・区切り（自分の予約・自動の区切り）・使用量（推定額） | ○ | ○ | ○ | ○ |
+| ログイン更新（`/relogin`） | ○ | × | × | × |
+| 枠切れの続きの依頼（`quota_resume_mode`）・週の枠の知らせ（`quota_alert_mode`） | ○ | × | × | × |
+| 使用枠の%（5時間・週）と、新規作成の既定のアカウントの振り分け | ○ | × | × | × |
+| claude.ai のリンク（Remote Control） | ○ | × | × | × |
+
+× の機能は、その方式のアカウントでは画面から隠れ、API も断ります。サブスクリプションでない方式は使った分だけ費用がかかるので、
+新規作成の既定には `unassigned_account` に書いたときだけ選びます。`GET /api/accounts` の各アカウントの `features` で、使える機能が分かります。
+
+**最低限の設定**の例（API キーで1アカウント・外から開かない）:
+```json
+{
+    "developing_dir": "C:\\work\\developing",
+    "working_dir": "C:\\work\\working",
+    "claude_provider": "api_key",
+    "prompt_cache_ttl_minutes": 5,
+    "auto_clear_mode": "dry_run"
+}
+```
+API キーは、**すべてのアカウントが `api_key` の方式なら**、Windows の利用者の環境変数 `ANTHROPIC_API_KEY` に置くのがいちばん安全です（子へそのまま渡ります）。
+**サブスクリプションや Bedrock のアカウントと混ぜるときは、利用者の環境変数に置かないでください。** `ANTHROPIC_` で始まる変数はどのアカウントの子にも渡るので、
+サブスクリプションのつもりの子（名前づけの `claude -p` を含む）がキーで動き、費用がかかりえます。混ぜるときはキーを使うアカウントの `env` に書きます（平文で残ります）。
+
+Bedrock のアカウントを足す例（既定のアカウントはサブスクリプションのまま）:
+```json
+"accounts": [
+    {"name": "main", "label": "既定", "main": true},
+    {"name": "aws", "label": "Bedrock", "provider": "bedrock",
+     "config_dir": "C:\\claude-aws\\cfg", "home": "C:\\claude-aws\\home",
+     "env": {"AWS_REGION": "us-east-1", "AWS_PROFILE": "claude"}}
+]
+```
+`bedrock`・`vertex` のアカウントには、`CLAUDE_CODE_USE_BEDROCK`／`_VERTEX` を `env` に書かなくても `1` を足します。
+**方式は `claude_provider` かアカウントの `provider` で決まります。** 利用者の環境変数に旗（`CLAUDE_CODE_USE_BEDROCK=1` 等）を置いただけでは切り替わらず、その方式でないアカウントの子からは落とします。`env` に `CLAUDE_CONFIG_DIR`・`HOME`・`USERPROFILE` は書けません。
+
 ## 仕組みの要点
 
 - 一覧: `~/.claude/sessions/<pid>.json`（Claude Code が書く）と会話の記録（`~/.claude/projects/…/*.jsonl`）を読む。
 - 送信: 相手のコンソールへ打鍵する（入力欄を画面から見分け、人の書きかけを守る）。mod `web-app-inbox` が入っていれば受け箱のファイルで渡す。
 - 台帳: このアプリが起こしたセッションは `~/.claude-web-app/launched.json` に残り、既定ではここに載った相手にだけ送る。
 - 信頼の登録: 起こすフォルダを Claude Code の「信頼済み」に登録するため、`~/.claude.json` を書き換えます（書き換える前に `~/.claude.json.claude-web-app.bak` へ控えを取ります）。
-- 状態は `~/.claude-web-app/` に置きます（台帳・送った履歴・タスク経由の起動の受け渡し）。
+- 状態は `~/.claude-web-app/` に置きます（台帳・送った履歴・タスク経由の起動の受け渡し・ファイラーの前の版の控え・メモ帳）。
+  環境変数 `CLAUDE_WEB_APP_STATE_DIR` があれば、その置き場を使います（試しで本物の置き場を汚さないため）。
+- 会話の画面: 会話の記録を差分で読んで Socket.IO で配る。入力は送信と同じ口、許可への答えは画面を読んで確かめてから1キー打つ。
 
 ## mod web-app-inbox（任意・上級者向け）
 
@@ -174,7 +262,8 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pytest tests test_trial_roles.py
 ```
 
-`tests/conftest.py` が、試験中に手元の `trial_roles.json`（claude-session-resumer 連携用の写し）を読まないように差し替えるので、pytest で走らせてください（unittest では差し替えが効きません）。
+`tests/conftest.py` が、試験中に手元の `trial_roles.json`（claude-session-resumer 連携用の写し）を読まないように差し替え、状態の置き場（`CLAUDE_WEB_APP_STATE_DIR`）を一時フォルダへ向けるので、pytest で走らせてください（unittest では差し替えが効きません）。
+pytest の外で本アプリのモジュールを読み込む台本を書くときは、読み込む前に `CLAUDE_WEB_APP_STATE_DIR` を一時フォルダへ向けてください（試しの印 `CLAUDE_WEB_APP_TRIAL=1` があるのに向け先が無いと、本物の置き場に書く前に止まります）。
 
 mod の試験（`tests/test_inbox_mod.py`）は Node.js が要ります（無ければ飛ばします）。
 

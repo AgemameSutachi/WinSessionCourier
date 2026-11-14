@@ -151,6 +151,9 @@
         /* ボタンが5つあるので、狭い幅では2段に折り返す（360px で1つ 57px まで縮むと文字が折れるため） */
         .session-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
         .session-actions .util-btn { flex: 1 1 28%; padding: 8px 0; }
+        /* 終了は横いっぱいに広げない（押し違えを防ぐ）。2026-11-15 に確かめた並び: ボタンは8つ（claude.ai・会話・ファイル・送る・末尾・設定・残す・終了）で
+           1段に3つずつ＝最後の段は「残す」（広い）と右端の「終了」（28%）。終了は確かめ（confirm）を挟むので、この並びのままにした */
+        .session-actions .util-btn.danger { flex: 0 1 28%; }
 
         .badge {
             font-size: 0.65rem;
@@ -195,6 +198,46 @@
         .session-meta.warn { color: #fbbf24; }
         .usage-line .hot { color: #f87171; font-weight: 600; }
         .usage-summary { font-size: 0.68rem; color: var(--muted-color); margin: -4px 2px 8px; line-height: 1.6; }
+        .usage-summary-text { white-space: pre-line; }
+
+        /* 細い%の棒（文脈・アカウントの枠）。70% 以上で警告色、90% 以上で強い警告色 */
+        .meter { display: inline-block; vertical-align: middle; width: 56px; height: 6px; border-radius: 3px;
+                 background: rgba(148, 163, 184, 0.22); overflow: hidden; margin: 0 4px 0 2px; }
+        .meter > span { display: block; height: 100%; background: var(--accent-color); }
+        .meter.warn > span { background: #fbbf24; }
+        .meter.hot > span { background: #f87171; }
+        .meter.none > span { width: 0 !important; }
+        .ctx-est { font-size: 0.62rem; color: var(--muted-color); margin-left: 1px; }
+
+        /* 一覧の上のアカウントの枠（アカウントごとに 5時間枠・週の枠の棒） */
+        .acct-limits { margin-bottom: 6px; }
+        /* 1アカウント1行。節（名前・5h・週・本数）の中では折り返さず、節の切れ目で折り返す（360px で最大2行） */
+        .acct-limit { padding: 2px 0; line-height: 1.7; }
+        .acct-part { white-space: nowrap; }
+        .acct-limit-head { color: var(--text-color); font-weight: 600; margin-right: 2px; }
+        .acct-limit .win { margin-right: 3px; }
+        .acct-limit .meter { width: 32px; }
+        .acct-sep { margin: 0 2px 0 0; }
+        /* 会話の長さの節（「会話の長さ 182k / 1.0M ▮ 18%」）は1つの塊で折り返す */
+        .ctx-part { white-space: nowrap; }
+        /* 一覧の上の要点の1行（押すと説明が開く） */
+        .usage-more > summary { cursor: pointer; list-style: none; }
+        .usage-more > summary::-webkit-details-marker { display: none; }
+        .usage-more .more-label { color: var(--accent-color); text-decoration: underline; white-space: nowrap; }
+        .usage-more[open] .more-label::after { content: "（閉じる）"; }
+        .usage-more .usage-summary-text { margin-top: 2px; }
+        .acct-limit .warn { color: #fbbf24; font-weight: 600; }
+        .acct-limit .hot { color: #f87171; font-weight: 600; }
+
+        /* 並べ替え・グループの選択（スマホ幅でも折り返して収まるように） */
+        .order-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 0 2px 8px; font-size: 0.7rem; color: var(--muted-color); }
+        .order-bar .pj-select { flex: 0 1 auto; padding: 3px 4px; font-size: 0.7rem; min-width: 0; max-width: 100%; }
+        .order-bar .util-btn { padding: 3px 8px; font-size: 0.72rem; }
+        .order-bar label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+        .order-bar input[type="checkbox"] { width: 16px; height: 16px; }
+        .session-group-head { font-size: 0.75rem; color: var(--text-color); font-weight: 600; margin: 12px 2px 6px;
+                              padding-bottom: 3px; border-bottom: 1px solid rgba(255, 255, 255, 0.1); word-break: break-all; }
+        .session-group-head .count { color: var(--muted-color); font-weight: 400; margin-left: 6px; }
 
         /* 送信モーダル */
         .send-warn { margin: 6px 0 10px; padding: 8px 10px; border-radius: 6px; font-size: 0.72rem; line-height: 1.6;
@@ -454,7 +497,7 @@
         <div class="header-tools">
             <div class="status-badge"><span class="status-dot"></span><span id="conn-text">接続中</span></div>
             <a class="util-btn" href="/history" title="送った履歴（起動・/clear・本文・一斉指示）" aria-label="送った履歴" style="text-decoration:none;">📜</a>
-            <a class="util-btn" href="/relogin" title="Claude のログインを更新する" style="text-decoration:none;">🔑</a>
+            <a class="util-btn" id="relogin-link" href="/relogin" title="Claude のログインを更新する" style="text-decoration:none;">🔑</a>
             <button class="util-btn" onclick="requestSessions()" title="一覧を更新">⟳</button>
             <button class="util-btn" onclick="restartSystem()" title="このアプリを再起動（セッションは巻き添えになりません）">⚙</button>
         </div>
@@ -467,6 +510,26 @@
         </div>
 
         <div id="usage-summary" class="usage-summary" style="display: none;"></div>
+        <div class="order-bar" id="session-order-bar">
+            <!-- 360px で1行に収めるため字は短く、言葉は title と aria-label で補う -->
+            <select id="order-key" class="pj-select" aria-label="並べ替えの順" title="並べ替えの順" onchange="changeSessionOrder()">
+                <option value="updated" title="最終更新の順">更新順</option>
+                <option value="created" title="作成（開始）の順">作成順</option>
+                <option value="name" title="名前の順">名前順</option>
+                <option value="status" title="状態の順">状態順</option>
+                <option value="account" title="アカウントの順">アカウント</option>
+                <option value="last_user" title="最後の入力の順">入力順</option>
+                <option value="context" title="文脈の%の順">文脈%</option>
+            </select>
+            <button type="button" class="util-btn" id="order-dir" onclick="toggleSessionOrderDir()" title="並びの向きを逆にする" aria-label="並びの向きを逆にする">↓</button>
+            <select id="order-group" class="pj-select" aria-label="グループ分け" title="グループ分け" onchange="changeSessionOrder()">
+                <option value="none" title="グループに分けない">組なし</option>
+                <option value="status" title="状態ごとに分ける">状態別</option>
+                <option value="folder" title="フォルダごとに分ける">フォルダ別</option>
+                <option value="account" title="アカウントごとに分ける">アカ別</option>
+            </select>
+            <label title="対応待ちの行を先頭に置く"><input type="checkbox" id="order-attention" aria-label="対応待ちの行を先頭に置く" onchange="changeSessionOrder()" checked>対応待ち↑</label>
+        </div>
         <div id="sessions-error" class="pj-error" style="display: none;"></div>
         <div id="sessions-container"></div>
 
@@ -646,15 +709,58 @@
             <label class="pj-label" for="move-account-prompt">起こし直しの最初の一言（省略可）</label>
             <textarea id="move-account-prompt" class="pj-input"
                       style="width: 100%; height: 80px; resize: vertical; margin-bottom: 6px; line-height: 1.5;"
-                      placeholder="省略すると「NOW.md（無ければ README.md）を読んで続きから」を送ります"></textarea>
+                      placeholder="省略すると「{{ handoff_phrase }}を読んで続きから」を送ります"></textarea>
             <label class="check-row"><input type="checkbox" id="move-account-force"> 作業中でも止めて移す</label>
 
             <div class="pj-hint">
                 割り当てを書き換え、この作業場で動いているセッションを<b>止めて</b>、移す先のアカウントで新しく起こします。
-                <b>前の会話は持ち越せません</b>（引き継ぎは NOW.md などのファイルで渡します）。以後はこのアカウントで起こします。
+                <b>前の会話は持ち越せません</b>（引き継ぎは {{ handoff_file }} などのファイルで渡します）。以後はこのアカウントで起こします。
             </div>
 
             <button class="pj-primary-btn" id="move-account-submit" onclick="submitMoveAccount()">移して起こし直す</button>
+        </div>
+    </div>
+
+    <!-- 動いているセッションの設定を変えて、同じ会話のまま起こし直すモーダル -->
+    <div id="config-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3>設定を変える</h3>
+                <button class="close-modal-btn" onclick="hideConfigModal()">&times;</button>
+            </div>
+
+            <div id="config-error" class="pj-error" style="display: none;"></div>
+            <div class="pj-hint" style="margin-top: 0;">対象: <b id="config-target">-</b></div>
+            <div id="config-current" class="pj-hint" style="margin-top: 0;"></div>
+            <div id="config-blockers" class="launch-warn" style="display: none;"></div>
+
+            <div id="config-account-box" style="display: none;">
+                <label class="pj-label" for="config-account">アカウント</label>
+                <select id="config-account" class="pj-select" style="width: 100%; margin-bottom: 4px;" onchange="updateConfigSummary()"></select>
+                <div id="config-account-hint" class="pj-hint" style="margin: 0 0 8px;"></div>
+            </div>
+            <div id="config-launch-options"></div>
+            <label class="pj-label" for="config-chrome">Chrome の道具</label>
+            <select id="config-chrome" class="pj-select" style="width: 100%; margin-bottom: 8px;" onchange="updateConfigSummary()">
+                <option value="">既定（claude の設定に従う）</option>
+                <option value="on">付ける（--chrome）</option>
+                <option value="off">付けない（--no-chrome）</option>
+            </select>
+
+            <label class="pj-label" for="config-prompt">起こし直しの最初の一言（省略可）</label>
+            <textarea id="config-prompt" class="pj-input"
+                      style="width: 100%; height: 64px; resize: vertical; margin-bottom: 6px; line-height: 1.5;"
+                      placeholder="省略すると何も送らずに入力待ちで起きます（アカウントを変えるときは「続きから」の一言を送ります）"></textarea>
+            <label class="check-row"><input type="checkbox" id="config-force" onchange="updateConfigSummary()"> 作業中でも止めて変える（作業中のターン・許可待ち・裏の仕事は切れます）</label>
+
+            <div class="pj-hint">
+                セッションを<b>止めて</b>、<b>同じ会話の続き</b>を新しい設定で起こし直します（会話の番号はそのまま）。
+                アカウントを変えるときは、会話の記録を移す先へ写して続きから起こし、以後この作業場はそのアカウントで起きます。
+                モデルは起動時の指定を読んでいるので、会話の中の /model で変えた分は「いま」に出ません。
+            </div>
+            <div id="config-summary" class="pj-hint"></div>
+
+            <button class="pj-primary-btn" id="config-submit" onclick="submitConfig()">変えて起こし直す</button>
         </div>
     </div>
 
@@ -865,6 +971,12 @@
             quotaResumeMode = msg.quota_resume_mode || null;
             liaisonEnabled = msg.liaison_enabled === true;
             accountList = msg.accounts || [];
+            // どのアカウントもサブスクリプションの方式でなければ、ログイン更新の入口を隠す（使えないため）
+            {
+                const link = document.getElementById("relogin-link");
+                const off = accountList.length > 0 && accountList.every(a => a.features && a.features.relogin === false);
+                if (link) link.style.display = off ? "none" : "";
+            }
             const errorBox = document.getElementById("sessions-error");
             if (msg.error) {
                 errorBox.style.display = "block";
@@ -904,10 +1016,54 @@
                 parts.push("今週 集計中");
             }
             if (u.context_tokens !== null && u.context_tokens !== undefined) {
-                const text = `会話の長さ ${formatTokens(u.context_tokens)}`;
-                parts.push(u.warn_context ? `<span class="warn">▲${escapeHtml(text)} 長い</span>` : escapeHtml(text));
+                parts.push(contextText(u));
             }
-            return `<div class="usage-line">${parts.join(" ・ ")}</div>`;
+            // 区切りの「・」は次の節の頭に付ける（折り返したとき行末にぶら下がらないように）
+            return `<div class="usage-line">${parts.map((p, i) => i ? `<span class="ctx-part">・${p}</span>` : p).join(" ")}</div>`;
+        }
+
+        // 文脈の上限の決め方（statusline 以外は推定。画面では ≈ を付け、意味は一覧の上の説明に1度だけ書く）
+        const CONTEXT_SOURCE_LABELS = {
+            statusline: "claude が渡した上限",
+            setting: "設定 context_window_tokens による推定",
+            statusline_model: "同じモデルのほかの会話で claude が渡した上限による推定",
+            model_suffix: "モデル名の [1m] による推定",
+            observed: "20万を超えた文脈を見たので 1M と推定",
+            default: "分からないので 20万と推定",
+        };
+
+        // %の棒の色（70% 以上で警告・90% 以上で強い警告）
+        function meterClass(pct) {
+            if (typeof pct !== "number") return "meter none";
+            if (pct >= 90) return "meter hot";
+            if (pct >= 70) return "meter warn";
+            return "meter";
+        }
+
+        function meterHtml(pct, title) {
+            const width = typeof pct === "number" ? Math.max(0, Math.min(100, pct)) : 0;
+            return `<span class="${meterClass(pct)}" title="${escapeHtml(title || "")}"><span style="width:${width}%"></span></span>`;
+        }
+
+        // 会話の長さ（「会話の長さ 182k / 1.0M ▮ 18%」・推定の上限は「≈1.0M」）。
+        // 上限があれば ▲ と色は棒の%（70・90）だけで決め、固定の目安（warn_context・15万）は上限の分からない行だけに使う
+        function contextText(u) {
+            const length = `会話の長さ ${formatTokens(u.context_tokens)}`;
+            if (typeof u.context_pct !== "number" || !u.context_window) {
+                return u.warn_context ? `<span class="warn">▲${escapeHtml(length)} 長い</span>` : escapeHtml(length);
+            }
+            const estimated = u.context_window_source !== "statusline";
+            const title = `文脈の上限 ${formatTokens(u.context_window)}（${CONTEXT_SOURCE_LABELS[u.context_window_source] || "推定"}）` +
+                (u.model ? `・${u.model}` : "");
+            const pct = u.context_pct;
+            const pctText = `${pct >= 10 ? Math.round(pct) : pct}%`;
+            const cls = pct >= 90 ? "hot" : (pct >= 70 ? "warn" : "");
+            const limit = estimated
+                ? `<span class="ctx-est" title="${escapeHtml(title)}">≈</span>${escapeHtml(formatTokens(u.context_window))}`
+                : escapeHtml(formatTokens(u.context_window));
+            return `<span class="ctx-part">` + (cls ? `<span class="${cls}">▲</span>` : "") + `${escapeHtml(length)} / ${limit}` +
+                meterHtml(pct, title) +
+                (cls ? `<span class="${cls}">${escapeHtml(pctText)}</span>` : escapeHtml(pctText)) + `</span>`;
         }
 
         // 自動の区切り（このアプリが起こしたセッションのうち、文脈が大きいもの・長く止まったもの）
@@ -917,37 +1073,50 @@
             on: "動いています（このアプリが起こしたセッションで、文脈が大きい・長く止まったものに引き継ぎを書かせてから /clear します）",
         };
 
+        // 一覧の上の説明を開いているか（4秒ごとに描き直しても畳まないよう覚える）
+        let usageDetailsOpen = false;
+
+        // 一覧の上: アカウントの枠（畳まない）＋要点の1行（押すと説明が開く）。
+        // 長い説明は <details> に畳む（360px で最初のカードが下がりすぎないように・評価2周目）
         function renderUsageSummary() {
             const box = document.getElementById("usage-summary");
-            if (!usageSummary) {
-                // 使用量の集計前でも、自動の区切りの状態は出す
-                const limits = accountLimitsText();
-                if (limits || (autoClearMode && AUTO_CLEAR_MODE_LABELS[autoClearMode])) {
-                    box.innerText = [limits, autoClearMode && AUTO_CLEAR_MODE_LABELS[autoClearMode]
-                        ? `自動の区切り: ${AUTO_CLEAR_MODE_LABELS[autoClearMode]}（「残す」を押した行は区切りません）。` : ""]
-                        .filter(Boolean).join("\n");
-                    box.style.display = "block";
-                } else {
-                    box.style.display = "none";
+            const limits = accountLimitsHtml();
+            // 文脈の棒の色と ≈ の意味（スマホでは title が読めないので、要点の行に短く1度だけ書く）
+            const hasMeter = sessions.some(s => s.usage && typeof s.usage.context_pct === "number" && s.usage.context_window);
+            const hasEstimate = sessions.some(s => s.usage && s.usage.context_window && s.usage.context_window_source !== "statusline");
+            const legend = [hasMeter ? "棒＝文脈の%（黄70・赤90）" : "", hasEstimate ? "≈＝推定の上限" : ""].filter(Boolean).join("・");
+            const more = [];
+            if (hasEstimate) more.push("≈ の付いた上限は claude から受け取れず推定したものです（設定 context_window_tokens で決められます）。");
+            if (hasMeter) more.push("会話の長さの棒は文脈の上限に対する%で、70% から黄と ▲、90% から赤です。");
+            let head = "";
+            if (usageSummary) {
+                const start = formatDateTime(usageSummary.week_start);
+                head = `今週 ${formatCost(usageSummary.total_cost)}（${start} から）`;
+                const perAccount = usageSummary.per_account || {};
+                if (accountList.length >= 2 && Object.keys(perAccount).length) {
+                    more.unshift(`内訳: ${accountList.map(a => `${a.label} ${formatCost(perAccount[a.name] || 0)}`).join("・")}。`);
                 }
-                return;
-            }
-            const start = formatDateTime(usageSummary.week_start);
-            const perAccount = usageSummary.per_account || {};
-            const accountPart = accountList.length >= 2 && Object.keys(perAccount).length
-                ? `内訳: ${accountList.map(a => `${a.label} ${formatCost(perAccount[a.name] || 0)}`).join("・")}。`
-                : "";
-            const limits = accountLimitsText();
-            let text = (limits ? limits + "\n" : "") + `今週（${start} から）の合計 ${formatCost(usageSummary.total_cost)}（推定・API 換算）。${accountPart}` +
-                `セッションの各行の % はこの合計に占める割合、会話の長さはいまの会話が読んでいるトークン数です。` +
-                `${usageSummary.warn_share_percent}% 超と ${formatTokens(usageSummary.warn_context_tokens)} 超には ▲ が付きます。`;
-            if (usageSummary.unknown_models && usageSummary.unknown_models.length) {
-                text += ` 単価の分からないモデルは $0 として数えています: ${usageSummary.unknown_models.join(", ")}`;
+                more.unshift(`今週（${start} から）の合計 ${formatCost(usageSummary.total_cost)} は推定（API 換算）です。` +
+                    `各行の「今週」の % はこの合計に占める割合（${usageSummary.warn_share_percent}% 超に ▲）、会話の長さはいまの会話が読んでいるトークン数です` +
+                    `（上限の分からない行は ${formatTokens(usageSummary.warn_context_tokens)} 超に ▲）。`);
+                if (usageSummary.unknown_models && usageSummary.unknown_models.length) {
+                    more.push(`単価の分からないモデルは $0 として数えています: ${usageSummary.unknown_models.join(", ")}`);
+                }
             }
             if (autoClearMode && AUTO_CLEAR_MODE_LABELS[autoClearMode]) {
-                text += ` 自動の区切り: ${AUTO_CLEAR_MODE_LABELS[autoClearMode]}（「残す」を押した行は区切りません）。`;
+                more.push(`自動の区切り: ${AUTO_CLEAR_MODE_LABELS[autoClearMode]}（「残す」を押した行は区切りません）。`);
             }
-            box.innerText = text;
+            const line = [head, legend].filter(Boolean).join(" ・ ");
+            if (!limits && !line && !more.length) {
+                box.style.display = "none";
+                return;
+            }
+            const details = more.length
+                ? `<details class="usage-more"${usageDetailsOpen ? " open" : ""} ontoggle="usageDetailsOpen = this.open">` +
+                  `<summary>${escapeHtml(line)}${line ? " " : ""}<span class="more-label">説明</span></summary>` +
+                  `<div class="usage-summary-text">${escapeHtml(more.join("\n"))}</div></details>`
+                : (line ? `<div>${escapeHtml(line)}</div>` : "");
+            box.innerHTML = limits + details;
             box.style.display = "block";
         }
 
@@ -977,6 +1146,232 @@
             return `<span class="badge ${cls}" title="Windows セッション ${escapeHtml(n)}">${escapeHtml(name)}</span> `;
         }
 
+        // --- session-order: begin ---
+        // 一覧の並べ替えとグループ分けの純粋関数（DOM に触らない。tests/test_session_order_js.py が node で試す）
+        // 鍵ごとの自然な向き（desc＝大きい・新しいものが先）。「逆順」はこれを反転する
+        const SESSION_SORT_NATURAL_DESC = {
+            updated: true, created: true, name: false, status: false,
+            account: false, last_user: true, context: true,
+        };
+        // 状態の並び（対応待ち → 作業中 → 待機中 → シェル → その他）
+        const SESSION_STATUS_ORDER = { waiting: 0, busy: 1, idle: 2, shell: 3 };
+
+        // 時刻（epoch ミリ秒の数か ISO の文字列）をミリ秒にする。読めなければ null
+        function sessionTimeMs(value) {
+            if (value === null || value === undefined || value === "") return null;
+            if (typeof value === "number") return isFinite(value) ? value : null;
+            const n = Date.parse(value);
+            return isNaN(n) ? null : n;
+        }
+
+        function sessionDisplayName(s) {
+            if (s.name) return String(s.name);
+            const parts = String(s.cwd || "").split(/[\\/]/).filter(Boolean);
+            return parts.length ? parts[parts.length - 1] : "";
+        }
+
+        // 自分の鍵か（"toString" などの継いだ名前を鍵として通さない）
+        function hasOwn(obj, key) {
+            return typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
+        }
+
+        // 並べ替えの値（null は向きに関わらず最後へ回す）
+        function sessionSortValue(s, key) {
+            switch (key) {
+                case "created": return sessionTimeMs(s.started_at);
+                case "name": return sessionDisplayName(s).toLowerCase() || null;
+                case "status": return hasOwn(SESSION_STATUS_ORDER, s.status) ? SESSION_STATUS_ORDER[s.status] : 9;
+                case "account": return s.account || null;
+                case "last_user": return sessionTimeMs(s.last_user_at);
+                case "context": {
+                    const pct = s.usage && s.usage.context_pct;
+                    return typeof pct === "number" ? pct : null;
+                }
+                default: return sessionTimeMs(s.updated_at);
+            }
+        }
+
+        // 対応待ちの順位（確定 0・推定 1・無し 2。サーバーの並びと同じ組）
+        function attentionRank(s) {
+            if (!s.attention) return 2;
+            return s.attention.certain ? 0 : 1;
+        }
+
+        function compareValues(a, b) {
+            if (typeof a === "string" || typeof b === "string") {
+                return String(a).localeCompare(String(b), "ja");
+            }
+            return a < b ? -1 : (a > b ? 1 : 0);
+        }
+
+        // opts: { key, reverse（自然な向きを逆にする）, attentionFirst（対応待ちを先頭）}。元の並びは変えない
+        function sortSessions(list, opts) {
+            const o = opts || {};
+            const key = hasOwn(SESSION_SORT_NATURAL_DESC, o.key) ? o.key : "updated";
+            const desc = SESSION_SORT_NATURAL_DESC[key] !== !!o.reverse;
+            return list.map((s, i) => ({ s, i })).sort((x, y) => {
+                if (o.attentionFirst) {
+                    const r = attentionRank(x.s) - attentionRank(y.s);
+                    if (r) return r;
+                }
+                const a = sessionSortValue(x.s, key);
+                const b = sessionSortValue(y.s, key);
+                if (a === null && b !== null) return 1;
+                if (b === null && a !== null) return -1;
+                if (a !== null && b !== null) {
+                    const c = compareValues(a, b);
+                    if (c) return desc ? -c : c;
+                }
+                // 同じ値は更新の新しい順、それも同じなら元の並び
+                const ua = sessionTimeMs(x.s.updated_at) || 0;
+                const ub = sessionTimeMs(y.s.updated_at) || 0;
+                if (ua !== ub) return ub - ua;
+                return x.i - y.i;
+            }).map(x => x.s);
+        }
+
+        // フォルダのグループ: 管理下は project_key に "/projects/" があればその前（親の作業場）、無ければ最初の段
+        // （developing・working 等）。管理外は cwd の親。親の作業場そのものの行は groupSessions が親の組へ入れる
+        function sessionFolderOf(s) {
+            if (s.project_key) {
+                const key = String(s.project_key).replace(/^\/+|\/+$/g, "");
+                const cut = key.indexOf("/projects/");
+                if (cut > 0) return key.slice(0, cut);
+                return key.split("/")[0];
+            }
+            const cwd = String(s.cwd || "").replace(/[\\/]+$/, "");
+            const cut = Math.max(cwd.lastIndexOf("/"), cwd.lastIndexOf("\\"));
+            return cut > 0 ? cwd.slice(0, cut) : (cwd || "");
+        }
+
+        // グループの鍵と見出し。labels は { status: 状態→表示名, account: 名前→表示名 }（省略可）。
+        // parents はフォルダの組の名前の集まり（project_key がそのどれかと同じ行は、その組へ入れる＝親と子を同じ組に）
+        function sessionGroupOf(s, groupBy, labels, parents) {
+            const l = labels || {};
+            if (groupBy === "status") {
+                const name = (l.status && l.status(s.status)) || s.status || "不明";
+                return { key: "status:" + (s.status || ""), label: name, order: sessionSortValue(s, "status") };
+            }
+            if (groupBy === "account") {
+                const name = s.account ? ((l.account && l.account(s.account)) || s.account) : "アカウント不明";
+                return { key: "account:" + (s.account || ""), label: name };
+            }
+            if (groupBy === "folder") {
+                const managed = !!s.project_key;
+                const own = managed ? String(s.project_key).replace(/^\/+|\/+$/g, "") : "";
+                const folder = managed && parents && parents.has(own) ? own : sessionFolderOf(s);
+                return {
+                    key: (managed ? "pk:" : "cwd:") + folder,
+                    label: (folder || "（フォルダ不明）") + (managed ? "" : "（管理対象外）"),
+                };
+            }
+            return { key: "", label: "" };
+        }
+
+        // 並べた後の list をグループに分ける（グループは中の先頭の行が早い順・状態だけは決まった順）
+        function groupSessions(list, groupBy, labels) {
+            if (!groupBy || groupBy === "none") return [{ key: "", label: "", items: list.slice() }];
+            const groups = [];
+            const byKey = {};
+            // フォルダの組の名前（管理下の行だけ）。親の作業場の行をその組へ寄せるのに使う
+            const parents = groupBy === "folder"
+                ? new Set(list.filter(s => s.project_key).map(sessionFolderOf))
+                : null;
+            for (const s of list) {
+                const g = sessionGroupOf(s, groupBy, labels, parents);
+                if (!byKey[g.key]) {
+                    byKey[g.key] = { key: g.key, label: g.label, order: g.order, first: groups.length, items: [] };
+                    groups.push(byKey[g.key]);
+                }
+                byKey[g.key].items.push(s);
+            }
+            if (groupBy === "status") {
+                groups.sort((a, b) => (a.order - b.order) || (a.first - b.first));
+            }
+            return groups.map(g => ({ key: g.key, label: g.label, items: g.items }));
+        }
+        // --- session-order: end ---
+
+        // 並べ替え・グループの選択は端末に覚える（読み書きできなくても一覧は出す）
+        const ORDER_STORAGE_KEY = "claude-web-app.session-order";
+        const ORDER_DEFAULTS = { key: "updated", reverse: false, group: "none", attentionFirst: true };
+
+        function loadSessionOrder() {
+            let saved = {};
+            try { saved = JSON.parse(localStorage.getItem(ORDER_STORAGE_KEY) || "{}") || {}; }
+            catch (e) { saved = {}; }
+            const order = { ...ORDER_DEFAULTS, ...saved };
+            if (!hasOwn(SESSION_SORT_NATURAL_DESC, order.key)) order.key = ORDER_DEFAULTS.key;
+            if (!["none", "status", "folder", "account"].includes(order.group)) order.group = ORDER_DEFAULTS.group;
+            order.reverse = order.reverse === true;
+            order.attentionFirst = order.attentionFirst !== false;
+            return order;
+        }
+
+        let sessionOrder = loadSessionOrder();
+
+        function saveSessionOrder() {
+            try { localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify(sessionOrder)); } catch (e) { /* 覚えられなくても並べ替えは効く */ }
+        }
+
+        // 向きの言い方（鍵ごとに自然な言い方。ボタンの title と aria-label に使う・ボタンの字は ↓／↑）
+        function orderDirLabel(order) {
+            const desc = SESSION_SORT_NATURAL_DESC[order.key] !== order.reverse;
+            if (order.key === "context") return desc ? "大きい順" : "小さい順";
+            if (["name", "account"].includes(order.key)) return desc ? "逆順（Z→A）" : "A→Z";
+            if (order.key === "status") return desc ? "逆順" : "対応待ちから";
+            return desc ? "新しい順" : "古い順";
+        }
+
+        function syncOrderControls() {
+            const key = document.getElementById("order-key");
+            const group = document.getElementById("order-group");
+            const att = document.getElementById("order-attention");
+            const dir = document.getElementById("order-dir");
+            if (key) key.value = sessionOrder.key;
+            if (group) group.value = sessionOrder.group;
+            if (att) att.checked = sessionOrder.attentionFirst;
+            if (dir) {
+                // 幅が変わらないよう字は矢印だけ（↓＝大きい・新しい・Z が先、↑＝小さい・古い・A が先）
+                const desc = SESSION_SORT_NATURAL_DESC[sessionOrder.key] !== sessionOrder.reverse;
+                const label = `並びの向き: ${orderDirLabel(sessionOrder)}（押すと逆にする）`;
+                dir.innerText = desc ? "↓" : "↑";
+                dir.title = label;
+                if (dir.setAttribute) dir.setAttribute("aria-label", label);
+            }
+        }
+
+        function changeSessionOrder() {
+            const key = document.getElementById("order-key").value;
+            // 並べる鍵を替えたら、向きはその鍵の自然な向き（新しい順・大きい順・A→Z）へ戻す
+            if (key !== sessionOrder.key) sessionOrder.reverse = false;
+            sessionOrder.key = key;
+            sessionOrder.group = document.getElementById("order-group").value;
+            sessionOrder.attentionFirst = document.getElementById("order-attention").checked;
+            saveSessionOrder();
+            syncOrderControls();
+            renderSessions();
+        }
+
+        function toggleSessionOrderDir() {
+            sessionOrder.reverse = !sessionOrder.reverse;
+            saveSessionOrder();
+            syncOrderControls();
+            renderSessions();
+        }
+
+        // 覚えた選択を部品に映す（一覧が届く前から選べるように）
+        syncOrderControls();
+
+        // 最後の入力・応答の時刻（ISO の文字列）を「3分前」の形で。入力は機械が送った伝言なども数える（語を「発言」にしない）
+        function activityLine(s) {
+            const user = sessionTimeMs(s.last_user_at);
+            const reply = sessionTimeMs(s.last_assistant_at);
+            if (user === null && reply === null) return "";
+            const when = (t) => (t === null ? "なし" : formatElapsed(t));
+            return `<div class="session-meta">最後の入力 ${when(user)} ・ 最後の応答 ${when(reply)}</div>`;
+        }
+
         function renderSessions() {
             const container = document.getElementById("sessions-container");
             const waitingCount = sessions.filter(s => s.attention).length;
@@ -995,7 +1390,19 @@
                 return;
             }
 
-            container.innerHTML = sessions.map(s => {
+            const groups = groupSessions(
+                sortSessions(sessions, sessionOrder),
+                sessionOrder.group,
+                { status: st => STATUS_LABELS[st], account: accountLabel },
+            );
+            container.innerHTML = groups.map(g =>
+                (g.label ? `<div class="session-group-head">${escapeHtml(g.label)}<span class="count">${g.items.length} 件</span></div>` : "") +
+                g.items.map(sessionCardHtml).join("")
+            ).join("");
+        }
+
+        // 1行（1枚のカード）の HTML
+        function sessionCardHtml(s) {
                 const statusKey = STATUS_LABELS[s.status] ? s.status : "other";
                 const statusLabel = STATUS_LABELS[s.status] || (s.status || "不明");
                 // 本アプリの管理対象外（PCのターミナル等で起動されたもの）も一覧には出す
@@ -1009,7 +1416,7 @@
                 <div class="${cardClass}">
                     ${attentionBar(s)}
                     <div class="session-head">
-                        <div class="session-name">${escapeHtml(s.name || shortProjectName(s.cwd))}</div>
+                        <div class="session-name">${escapeHtml(sessionDisplayName(s))}</div>
                         <span>${s.kept ? '<span class="badge kept" title="自動の区切り・起こし直しの対象から外しています">残す</span> ' : ""}${s.clear_reserved ? '<span class="badge reserved">区切り予約済み</span> ' : (s.auto_waiting ? '<span class="badge reserved">自動の区切りを依頼中</span> ' : "")}${s.elevated ? '<span class="badge admin" title="管理者として昇格して動いています">管理者</span> ' : (s.elevated === null ? '<span class="badge other" title="権限を読めませんでした。管理者で動いていて、このアプリ（通常の権限）からは確かめられないことが多いです（ほかに終わりかけのプロセス等）。バッジ無しは通常の権限です">権限 不明</span> ' : "")}${accountBadge(s)}${winSessionBadge(s.win_session)}<span class="badge ${statusKey}">${escapeHtml(statusLabel)}</span></span>
                     </div>
                     <div class="session-meta">${place}</div>
@@ -1020,19 +1427,26 @@
                         ? `<div class="session-meta warn">${escapeHtml(quotaStopText(s))}</div>`
                         : ""}
                     <div class="session-meta">開始 ${formatElapsed(s.started_at)} ・ 更新 ${formatElapsed(s.updated_at)} ・ PID ${escapeHtml(s.pid)}</div>
+                    ${activityLine(s)}
                     ${usageLine(s.usage)}
                     <div class="session-actions">
                         ${s.url
                             ? `<a class="util-btn primary" style="text-align:center; text-decoration:none; line-height:1.6;" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">claude.ai で開く</a>`
                             : `<button class="util-btn" disabled title="claude.ai への登録待ちです">リンク準備中</button>`}
+                        <a class="util-btn" style="text-align:center; text-decoration:none; line-height:1.6;" href="/chat/${encodeURIComponent(s.pid)}" title="会話を読み、指示を送り、許可に答える画面">会話</a>
+                        <a class="util-btn" style="text-align:center; text-decoration:none; line-height:1.6;" href="/files/${encodeURIComponent(s.pid)}" title="作業フォルダのファイルを見る・書き換える／作業場のメモ">ファイル</a>
                         <button class="util-btn" onclick="openSendModal('${jsQuote(s.pid)}')" title="/clear と本文を送る">送る</button>
                         <button class="util-btn" onclick="openTailModal('${jsQuote(s.pid)}')" title="会話の直近の発言と応答を読む">末尾</button>
+                        ${s.launched_by_app && s.project_key
+                            ? `<button class="util-btn" onclick="openConfigModal('${jsQuote(s.pid)}')" title="アカウント・起動先・権限・モード・モデルを変えて、同じ会話のまま起こし直す">設定</button>`
+                            : `<button class="util-btn" style="opacity: 0.5;" onclick="showToast('${s.launched_by_app
+                                ? "この作業場はプロジェクトの一覧に無いため、設定を変えられません。"
+                                : "このアプリが起こしたセッションだけ設定を変えられます（PC のターミナル等で開いたものは変えられません）。"}')">設定</button>`}
                         <button class="util-btn" onclick="toggleKeep('${jsQuote(s.pid)}', ${s.kept ? "false" : "true"}, ${s.launched_by_app ? "true" : "false"})"
                             title="${s.kept ? "残す印を外す（自動の区切りの対象に戻す）" : "自動で区切らずに残す"}">${s.kept ? "残すをやめる" : "残す"}</button>
                         <button class="util-btn danger" onclick="stopSession('${jsQuote(s.pid)}', '${jsQuote(s.name || '')}')">終了</button>
                     </div>
                 </div>`;
-            }).join("");
         }
 
         // 「残す」印: 付けたセッションは自動の区切り（文脈が大きい・長く止まった）の対象から外れる
@@ -1245,8 +1659,8 @@
 
         /* ---- 起動オプション（モデル・権限モード・思考の深さ・起動先セッション） ----
            選択肢はサーバー（session_manager.launch_option_choices）から受け取る。
-           前回の選択は端末ごとに覚えるが、bypassPermissions だけは毎回選び直させる
-           （うっかり全確認なしで起動し続ける事故を防ぐため）。 */
+           前回の選択は端末ごとに覚える。bypassPermissions も覚える（2026-11-15・ユーザーの決定「案 B」）が、
+           起動ボタンを押すたびに確認を1回挟む（confirmLaunchOptions）。管理者だけは毎回選び直させる。 */
         const LAUNCH_CHOICES = {{ launch_choices | tojson }};
         const LAUNCH_FIELDS = [
             { key: "model", label: "モデル" },
@@ -1265,19 +1679,25 @@
 
         function saveLaunchPrefs(options) {
             const prefs = { ...options };
-            if (prefs.permission_mode === "bypassPermissions") prefs.permission_mode = "";
-            // 管理者での起動も、うっかり続けないよう次回に引き継がない
+            // 管理者での起動は、うっかり続けないよう次回に引き継がない
             if (prefs.elevation === "admin") prefs.elevation = "";
             try { localStorage.setItem(LAUNCH_STORAGE_KEY, JSON.stringify(prefs)); } catch (e) { /* 保存できなくても起動は続ける */ }
         }
 
-        function renderLaunchOptions(prefix) {
-            const prefs = loadLaunchPrefs();
-            if (prefs.permission_mode === "bypassPermissions") prefs.permission_mode = "";
-            if (prefs.elevation === "admin") prefs.elevation = "";
+        // initial を渡すと、端末に覚えた前回の選択ではなくその値で選ぶ（一覧の「設定」で今の値を出す用）
+        function renderLaunchOptions(prefix, initial) {
+            const prefs = initial ? { ...initial } : loadLaunchPrefs();
+            if (!initial && prefs.elevation === "admin") prefs.elevation = "";
             const current = LAUNCH_CHOICES.current_win_session;
             const fields = LAUNCH_FIELDS.map(f => {
-                const options = (LAUNCH_CHOICES[f.key] || []).map(c => {
+                const choices = [...(LAUNCH_CHOICES[f.key] || [])];
+                // 今の値が選択肢に無い（セッション2のデスクトップ等）ときは、それを「このまま」として足して選ぶ
+                // （先頭の「既定」が選ばれて、変えたつもりの無い項目が変わらないように）
+                if (initial && initial[f.key] && !choices.some(c => c.value === initial[f.key])) {
+                    const name = f.key === "win_session" ? winSessionName(initial[f.key]) : initial[f.key];
+                    choices.unshift({ value: initial[f.key], label: `${name}（いまのまま）` });
+                }
+                const options = choices.map(c => {
                     let label = c.label;
                     if (f.key === "win_session" && c.value === "" && current != null) label += `＝${winSessionName(current)}`;
                     const selected = (prefs[f.key] || "") === c.value ? " selected" : "";
@@ -1299,12 +1719,12 @@
                     <div class="launch-warn" id="${prefix}-launch-warn">
                         ⚠ <b>bypassPermissions</b> は、ファイル削除やコマンド実行も含めて<b>すべての確認を省略</b>します。
                         PreToolUse のフックを入れていればそれは効きますが、分類器による判定は行われません。
-                        信頼できる作業にだけ使ってください（この選択は次回に引き継ぎません）。
+                        信頼できる作業にだけ使ってください${initial ? "" : "（この選択は次回も引き継ぎます。戻すときは「既定」を選んでください）"}。
                     </div>
                     <div class="launch-warn" id="${prefix}-admin-warn">
                         ⚠ <b>管理者</b>で起動すると、claude が実行するコマンドも管理者として動き、
-                        システムの設定やほかの利用者のファイルまで変更できます。管理者が要る作業にだけ使ってください
-                        （この選択は次回に引き継ぎません）。
+                        システムの設定やほかの利用者のファイルまで変更できます。管理者が要る作業にだけ使ってください${initial ? "" : `
+                        （この選択は次回に引き継ぎません）`}。
                     </div>
                 </details>`;
             updateLaunchSummary(prefix);
@@ -1434,8 +1854,17 @@
             return a.over_window === window ? " ▲" : "";
         }
 
+        // サブスクリプションでない方式（API キー・Bedrock・Vertex）には5時間枠・週の枠が無い
+        function noQuota(a) {
+            return !!(a && a.features && a.features.usage_pct === false);
+        }
+        function noQuotaText(a) {
+            return `${a.provider_label || a.provider} の方式（枠なし・使った分だけ課金）`;
+        }
+
         // 選択肢に出す短い形（「サブ ▲ 5時間枠 85% 使用・週 12%」）。時刻と古い値は注記へ
         function accountOptionText(a) {
+            if (noQuota(a)) return `${a.label} ${noQuotaText(a)}`;
             const w = a.weekly;
             const weekly = w && w.known ? `週 ${Math.round(w.used_percentage)}%` : "週の枠 分からない";
             return `${a.label}${a.over_window ? " ▲" : ""} ${fiveHourText(a, false)}・${weekly}`;
@@ -1444,6 +1873,7 @@
         // 1アカウントの詳しい形（回復の時刻・古い値・分からない理由つき）。
         // weeklyResets が false なら週の枠の回復時刻を出さない（一覧の上の行がスマホで折り返さないように）
         function accountDetailText(a, withReason, weeklyResets = true) {
+            if (noQuota(a)) return noQuotaText(a);
             return `${fiveHourText(a, withReason)}${overMark(a, "five_hour")}${windowExtras(a.five_hour, a.five_hour_resets)}` +
                 `・${weeklyText(a.weekly, withReason)}${overMark(a, "weekly")}` +
                 `${windowExtras(a.weekly, weeklyResets ? a.weekly_resets : "")}`;
@@ -1451,6 +1881,7 @@
 
         // 分からなかった枠で読みに行った置き場（statusline のフォルダ）。両方の枠で同じなら1回だけ
         function accountPlaceText(a) {
+            if (noQuota(a)) return "";
             const places = [a.five_hour_unlimited ? null : a.five_hour, a.weekly]
                 .filter(w => w && !w.known && w.place)
                 .map(w => w.place);
@@ -1467,12 +1898,57 @@
             }).filter(Boolean).join("\n");
         }
 
-        // 一覧の上に出す、アカウントごとの枠（何本まで載せられるかを人が見て決めるため）。スマホで読めるよう1アカウント1行
-        function accountLimitsText() {
-            if (accountList.length < 2) return "";
-            return "アカウントの枠（▲＝5時間枠が目安以上か週の枠を使い切り・新しいセッションの既定にしない）\n" + accountList.map(a =>
-                `${a.label}: ${accountDetailText(a, false, false)}｜${a.running || 0}本（作業中${a.busy || 0}本）`
-            ).join("\n");
+        // 一覧の上に出す枠の一節（「5h ▮ 85% ▲（14:00）」）。一覧の上では「分からない」の理由は出さない
+        // （理由は新規作成の選択肢の注記に出る）。値が読めた印があっても%が数でなければ「分からない」
+        // lead は節の頭に付ける区切り（「・」を節の中に入れ、行末にぶら下がらないようにする）。
+        // many が偽（アカウントが1つ）なら ▲ を出さない（凡例が無く、既定を選ぶ相手もいないため）
+        function accountWindowPart(a, window, many, lead) {
+            const info = a[window];
+            const name = window === "five_hour" ? "5h" : "週";
+            const resets = window === "five_hour" ? a.five_hour_resets : a.weekly_resets;
+            const raw = info && info.known ? info.used_percentage : null;
+            const pct = typeof raw === "number" && isFinite(raw) ? raw : null;
+            let body;
+            if (window === "five_hour" && pct === null && a.five_hour_unlimited) {
+                body = "上限なし";
+            } else if (pct === null) {
+                body = "分からない";
+            } else {
+                const cls = pct >= 90 ? "hot" : (pct >= 70 ? "warn" : "");
+                const pctText = `${Math.round(pct)}%`;
+                const extras = [];
+                if (info.reset_passed) extras.push("回復済み");
+                else if (resets) extras.push(resets);
+                if (info.stale) extras.push("古い値");
+                body = meterHtml(pct, `${window === "five_hour" ? "5時間枠" : "週の枠"} ${pctText} 使用`) +
+                    (cls ? `<span class="${cls}">${pctText}</span>` : pctText) +
+                    escapeHtml((many ? overMark(a, window) : "") + (extras.length ? `（${extras.join("・")}）` : ""));
+            }
+            return `<span class="acct-part">${lead || ""}<span class="win">${name}</span>${body}</span>`;
+        }
+
+        // 一覧の上に出す、アカウントごとの枠（何本まで載せられるかを人が見て決めるため）。
+        // 1アカウント1行（狭い幅では節の切れ目で折り返す）。アカウントが1つなら名前・本数・凡例を省いて棒だけ
+        function accountLimitsHtml() {
+            if (!accountList.length) return "";
+            const many = accountList.length >= 2;
+            const sep = '<span class="acct-sep">・</span>';
+            const rows = accountList.map(a => {
+                const parts = [];
+                if (many) parts.push(`<span class="acct-part acct-limit-head">${escapeHtml(a.label)}</span>`);
+                if (noQuota(a)) {
+                    parts.push(`<span class="acct-part">${escapeHtml(noQuotaText(a))}</span>`);
+                } else {
+                    parts.push(accountWindowPart(a, "five_hour", many, ""));
+                    parts.push(accountWindowPart(a, "weekly", many, sep));
+                }
+                if (many) parts.push(`<span class="acct-part">${sep}${a.running || 0}本（作業中${a.busy || 0}）</span>`);
+                return `<div class="acct-limit">${parts.join(" ")}</div>`;
+            }).join("");
+            const legend = many
+                ? `<div class="acct-legend">枠の ▲＝新規の既定にしない（5時間枠が目安以上・週を使い切り）</div>`
+                : "";
+            return `<div class="acct-limits">${legend}${rows}</div>`;
         }
 
         // 枠を使い切って止まった行の文。claude は時刻を過ぎても自分では再開しないので、本アプリが頼むか
@@ -1653,7 +2129,13 @@
             const project = startTargetKey;
             const to = document.getElementById("move-account-to").value;
             const label = (accountsInfo.accounts.find(a => a.name === to) || {}).label || to;
-            if (!confirm(`「${project}」を ${label} へ移します。\n動いているセッションは止まり、前の会話は持ち越せません。よろしいですか？`)) return;
+            // 起こし直しは下の起動モーダルの選択を使う。覚えた bypass・管理者が黙って載らないよう、確かめの1回に添える
+            const launchOptions = readLaunchOptions("start");
+            const risks = [];
+            if (launchOptions.permission_mode === "bypassPermissions") risks.push("bypassPermissions（すべての確認を省略）");
+            if (launchOptions.elevation === "admin") risks.push("管理者権限");
+            const riskLine = risks.length ? `\n起こし直しは ${risks.join(" と ")}で起動します。` : "";
+            if (!confirm(`「${project}」を ${label} へ移します。\n動いているセッションは止まり、前の会話は持ち越せません。${riskLine}よろしいですか？`)) return;
             const btn = document.getElementById("move-account-submit");
             const errorBox = document.getElementById("move-account-error");
             btn.disabled = true;
@@ -1664,7 +2146,7 @@
                 account: to,
                 prompt: document.getElementById("move-account-prompt").value.trim(),
                 force: document.getElementById("move-account-force").checked,
-                ...readLaunchOptions("start"),
+                ...launchOptions,
             };
             try {
                 const res = await fetch("/api/accounts/move", { method: "POST", headers: SCREEN_HEADERS, body: JSON.stringify(body) });
@@ -1694,6 +2176,236 @@
                 btn.innerText = "移して起こし直す";
                 errorBox.style.display = "block";
                 errorBox.innerText = `移せませんでした: ${e}`;
+            }
+        }
+
+        /* ---- 一覧の「設定」: 止めて、同じ会話を新しい設定で起こし直す（POST /api/sessions/<pid>/reconfigure） ---- */
+        let configPid = null;
+        let configCurrent = null;
+        let configBlockers = [];
+        // 開くたびに進める番号。同じ行を開き直したとき、前の応答が後から着いても使わない
+        let configSeq = 0;
+        // 止めた後に起こせなかったなど、このモーダルではもう送れない状態
+        let configDone = false;
+        const CHROME_VALUES = { "": null, on: true, off: false };
+
+        function chromeKey(value) {
+            return value === true ? "on" : value === false ? "off" : "";
+        }
+
+        function configOptionText(key, value) {
+            if (!value) return "既定";
+            if (key === "win_session") return winSessionName(value);
+            if (key === "elevation") return ELEVATION_NAMES[value] || value;
+            return value;
+        }
+
+        async function openConfigModal(pid) {
+            const s = sessions.find(x => String(x.pid) === String(pid));
+            configPid = pid;
+            configCurrent = null;
+            configBlockers = [];
+            configDone = false;
+            const seq = ++configSeq;
+            const stale = () => seq !== configSeq;
+            document.getElementById("config-target").innerText =
+                s ? `${s.name || shortProjectName(s.cwd)}（PID ${pid}）` : `PID ${pid}`;
+            document.getElementById("config-error").style.display = "none";
+            document.getElementById("config-blockers").style.display = "none";
+            document.getElementById("config-current").innerText = "今の設定を読み込み中...";
+            document.getElementById("config-launch-options").innerHTML = "";
+            document.getElementById("config-account-box").style.display = "none";
+            document.getElementById("config-prompt").value = "";
+            document.getElementById("config-force").checked = false;
+            document.getElementById("config-summary").innerText = "";
+            const btn = document.getElementById("config-submit");
+            btn.disabled = true;
+            btn.innerText = "変えて起こし直す";
+            document.getElementById("config-modal").style.display = "flex";
+            let data;
+            try {
+                const res = await fetch(`/api/sessions/${encodeURIComponent(pid)}/config`, { headers: SCREEN_HEADERS });
+                data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+            } catch (e) {
+                if (stale()) return;
+                document.getElementById("config-current").innerText = "";
+                showConfigError(`今の設定を読めませんでした: ${e.message || e}`);
+                return;
+            }
+            // 開き直しの途中で前の応答が後から着いたときは使わない
+            if (stale()) return;
+            configCurrent = data.current;
+            const c = data.current;
+            document.getElementById("config-current").innerText =
+                "いま: " + [
+                    accountList.length >= 2 && c.account ? accountLabel(c.account) : "",
+                    // 起動先は実際の番号で出す（サーバーは 0 以外を「デスクトップ(S1)」として扱う）
+                    ...LAUNCH_FIELDS.map(f => `${f.label} ${f.key === "win_session" && data.win_session_actual != null
+                        ? winSessionName(data.win_session_actual) : configOptionText(f.key, c[f.key])}`),
+                    `Chrome ${c.chrome === true ? "付ける" : c.chrome === false ? "付けない" : "既定"}`,
+                ].filter(Boolean).join(" / ");
+            renderLaunchOptions("config", c);
+            const box = document.getElementById("config-launch-box");
+            if (box) box.open = true;
+            document.getElementById("config-launch-options").onchange = updateConfigSummary;
+            document.getElementById("config-chrome").value = chromeKey(c.chrome);
+            showConfigBlockers(data.blockers || []);
+            await loadConfigAccounts(c.account, stale);
+            if (stale()) return;
+            updateConfigSummary();
+        }
+
+        // 変えられない理由の箱を描く（開いたときと、送って 409 で理由が返ったとき）
+        function showConfigBlockers(blockers) {
+            configBlockers = blockers;
+            const blockerBox = document.getElementById("config-blockers");
+            if (!blockers.length) { blockerBox.style.display = "none"; return; }
+            const hard = blockers.filter(b => !b.forceable);
+            blockerBox.innerText = (hard.length
+                ? "⚠ いまは変えられません: " + hard.map(b => b.text).join("・")
+                : "⚠ " + blockers.map(b => b.text).join("・") + "。変えるには下の「作業中でも止めて変える」にチェックを入れてください。");
+            blockerBox.style.display = "block";
+        }
+
+        async function loadConfigAccounts(current, stale) {
+            if (accountList.length < 2) return;
+            const select = document.getElementById("config-account");
+            const hint = document.getElementById("config-account-hint");
+            hint.innerText = "";
+            // 今のアカウントが一覧に無い（読めない・設定から消えた）ときも「いま」を選んでおく
+            // （先頭の別のアカウントが選ばれて、変えたつもりの無いアカウントが変わらないように）
+            const currentOption = `<option value="${escapeHtml(current)}" selected>${escapeHtml(accountLabel(current) || current || "不明")}（いま）</option>`;
+            try {
+                const data = await fetchAccounts(null);
+                if (stale()) return;
+                const selectable = a => a.usable && (a.main || !data.pending_import);
+                const others = data.accounts.filter(a => a.name !== current);
+                select.innerHTML = currentOption + others.map(a =>
+                    `<option value="${escapeHtml(a.name)}"${selectable(a) ? "" : " disabled"}>` +
+                    `${escapeHtml(!a.usable ? `${a.label} 使えません` : selectable(a) ? accountOptionText(a) : `${a.label} いまは選べません`)}</option>`
+                ).join("");
+                if (data.pending_import) hint.innerText = `いまは ${mainAccountLabel()} 以外へは移せません（取り込みを待っています: ${data.pending_import}）。`;
+            } catch (e) {
+                // 読めなくても、アカウント以外の設定は変えられる（アカウントは今のまま）
+                select.innerHTML = currentOption;
+                hint.innerText = "アカウントの一覧を読めなかったので、アカウントは今のままです（変えるなら閉じて開き直してください）。";
+            }
+            document.getElementById("config-account-box").style.display = "block";
+        }
+
+        function readConfigWanted() {
+            const wanted = { ...readLaunchOptions("config"), chrome: CHROME_VALUES[document.getElementById("config-chrome").value] };
+            const accountBox = document.getElementById("config-account-box");
+            wanted.account = accountBox.style.display === "none" ? configCurrent.account : document.getElementById("config-account").value;
+            return wanted;
+        }
+
+        function configChanges() {
+            if (!configCurrent) return [];
+            const wanted = readConfigWanted();
+            return Object.keys(wanted).filter(k => (wanted[k] ?? null) !== (configCurrent[k] ?? null));
+        }
+
+        // 変える項目の要約と、送るボタンを押せるか（変える項目が無い・押し切れない理由がある・
+        // 押し切れる理由があるのにチェックが無い、のときは押せない。押せない理由はボタンの文で出す）
+        function updateConfigSummary() {
+            const box = document.getElementById("config-summary");
+            const btn = document.getElementById("config-submit");
+            if (!configCurrent || configDone) { box.innerText = ""; btn.disabled = true; return; }
+            const changes = configChanges();
+            const wanted = readConfigWanted();
+            const names = { account: "アカウント", chrome: "Chrome" };
+            LAUNCH_FIELDS.forEach(f => { names[f.key] = f.label; });
+            box.innerText = changes.length
+                ? "変える項目: " + changes.map(k => {
+                    if (k === "account") return `アカウント → ${accountLabel(wanted.account)}`;
+                    if (k === "chrome") return `Chrome → ${wanted.chrome === true ? "付ける" : wanted.chrome === false ? "付けない" : "既定"}`;
+                    return `${names[k]} → ${configOptionText(k, wanted[k])}`;
+                }).join(" / ")
+                : "変える項目はまだありません。";
+            const hard = configBlockers.some(b => !b.forceable);
+            const needsForce = configBlockers.some(b => b.forceable) && !document.getElementById("config-force").checked;
+            btn.disabled = hard || needsForce || !changes.length;
+            btn.innerText = hard ? "いまは変えられません"
+                : needsForce ? "「作業中でも止めて変える」を選ぶと押せます"
+                : !changes.length ? "変える項目を選んでください"
+                : "変えて起こし直す";
+        }
+
+        function showConfigError(text) {
+            const box = document.getElementById("config-error");
+            box.innerText = text;
+            box.style.display = "block";
+        }
+
+        function hideConfigModal() {
+            if (document.getElementById("config-submit").innerText.startsWith("起こし直しています")) {
+                showToast("起こし直している最中です。結果が出るまでお待ちください。");
+                return;
+            }
+            configPid = null;
+            configSeq++;
+            document.getElementById("config-modal").style.display = "none";
+        }
+
+        async function submitConfig() {
+            const pid = configPid;
+            if (!configCurrent || pid === null || configDone) return;
+            const changes = configChanges();
+            if (!changes.length) { showConfigError("変える項目がありません。"); return; }
+            const wanted = readConfigWanted();
+            const force = document.getElementById("config-force").checked;
+            // 確かめは1回にまとめる。危ない選択（bypass・管理者）は、その項目を変えて選んだときだけ添える
+            const risks = [];
+            if (changes.includes("permission_mode") && wanted.permission_mode === "bypassPermissions") risks.push("モードを bypassPermissions（すべての確認を省略）にします。");
+            if (changes.includes("elevation") && wanted.elevation === "admin") risks.push("権限を管理者にします。");
+            if (changes.includes("account")) risks.push(`アカウントを ${accountLabel(wanted.account)} へ移し、以後この作業場はそちらで起きます。`);
+            if (force) risks.push("作業中のターン・許可待ち・裏の仕事は切れます。");
+            if (!confirm(["このセッションを止めて、同じ会話を新しい設定で起こし直します。", ...risks, "よろしいですか？"].join("\n"))) return;
+            const body = { force: force, prompt: document.getElementById("config-prompt").value.trim() };
+            // 変えた項目だけ送る（書かなかった項目はサーバーが今のまま引き継ぐ）
+            changes.forEach(k => { body[k] = wanted[k]; });
+            const btn = document.getElementById("config-submit");
+            btn.disabled = true;
+            btn.innerText = "起こし直しています...（止めて、起こして、登録を待っています）";
+            document.getElementById("config-error").style.display = "none";
+            // 応答が来ないままモーダルを閉じられなくならないよう、長めに打ち切る（起こし直しは登録待ちを含め1〜2分）
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 180000);
+            try {
+                const res = await fetch(`/api/sessions/${encodeURIComponent(pid)}/reconfigure`, { method: "POST", headers: SCREEN_HEADERS, body: JSON.stringify(body), signal: controller.signal });
+                const data = await res.json().catch(() => ({}));
+                btn.innerText = "変えて起こし直す";
+                if (!res.ok || !data.ok) {
+                    const screen = (data.screen || []).length ? `\n\n画面の末尾:\n${data.screen.join("\n")}` : "";
+                    showConfigError((data.error || `変えられませんでした（HTTP ${res.status}）。`) + screen);
+                    // 送った後に増えた理由（作業中になった等）で、ボタンの押せる・押せないを描き直す
+                    if (Array.isArray(data.blockers)) showConfigBlockers(data.blockers);
+                    if (res.status === 502 || res.status === 404) {
+                        // 前のセッションはもう止まっている（または居ない）。このモーダルから送り直しても届かない
+                        configDone = true;
+                        btn.innerText = "閉じて一覧から確かめてください";
+                    }
+                    updateConfigSummary();
+                    requestSessions();
+                    return;
+                }
+                configPid = null;
+                document.getElementById("config-modal").style.display = "none";
+                showToast(`設定を変えて起こし直しました（PID ${data.pid || "?"}）。` +
+                          (data.warning ? `\n⚠ ${data.warning}` : ""), data.warning ? 15000 : 5000);
+                requestSessions();
+            } catch (e) {
+                configDone = true;
+                btn.innerText = "閉じて一覧から確かめてください";
+                showConfigError(e.name === "AbortError"
+                    ? "3分待っても応答がありませんでした。起こし直しが済んだかは一覧で確かめてください。"
+                    : `変えられませんでした: ${e}。起こし直しが途中まで進んだかもしれないので、一覧で確かめてください。`);
+                updateConfigSummary();
+                requestSessions();
+            } finally {
+                clearTimeout(timer);
             }
         }
 
@@ -2199,10 +2911,14 @@
             const nameInput = document.getElementById("create-name");
             const submitBtn = document.getElementById("create-submit");
             nameInput.value = "";
-            nameInput.placeholder = "ローカルLLMが命名中...";
+            nameInput.placeholder = "名前を考えています...";
             submitBtn.disabled = true;
             submitBtn.innerText = "名前を生成中...";
-            socket.emit("suggest_project_name", { text: text });
+            // 名前づけの claude -p も、選んでいるアカウントの置き場で起こす（空なら新規作成の既定）
+            const namingBox = document.getElementById("create-account-box");
+            const namingAccount = namingBox && namingBox.style.display !== "none" && !createAccountsLoading
+                ? document.getElementById("create-account").value : "";
+            socket.emit("suggest_project_name", { text: text, account: namingAccount });
         }
 
         socket.on("project_name_suggested", (msg) => {

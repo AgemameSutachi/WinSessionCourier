@@ -36,10 +36,12 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import accounts  # noqa: E402
+import app_state  # noqa: E402
 import session_manager as sm  # noqa: E402
 
 BASE = "http://127.0.0.1:5002"
-STATE_DIR = os.path.join(accounts.USER_DIR, ".claude-web-app")
+# 置き場は app_state が決める（試しは一時フォルダ・本番は ~/.claude-web-app）
+STATE_DIR = app_state.STATE_DIR
 LOG_PATH = os.path.join(STATE_DIR, "migration_drill.log.jsonl")
 # --phase out から back へ渡す（会話の番号・合言葉・移す先の url）
 PHASE_PATH = os.path.join(STATE_DIR, "migration_drill.phase.json")

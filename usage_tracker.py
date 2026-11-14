@@ -7,7 +7,8 @@ projects も数える（置き場の並びは呼び手が渡す・accounts.py）
 同じ数え方をするが、5006 には期間を区切る口が無く「日曜 20:00 からの今週」を出せないため、
 ここで差分読みしながら集計する。
 
-- 今週: 毎週日曜 20:00（日本時間）から（ユーザーの指定・2026-10-12）。
+- 今週: 毎週日曜 20:00（日本時間）から（ユーザーの指定・2026-10-12）。設定 usage_week_start で変えられる
+  （曜日・時刻・タイムゾーン。サブスクリプションの週の枠が戻る時刻に合わせる）。
 - 使用量: 応答ごとの usage を単価表で米ドルに換算した推定額（API 換算の目安で、請求額ではない）。
   1つの応答は thinking / text / tool_use の複数行に同じ usage が写されるので、
   message.id（無ければ requestId）で畳む（5006 と同じ）。
@@ -20,6 +21,7 @@ projects も数える（置き場の並びは呼び手が渡す・accounts.py）
 import glob
 import json
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -34,6 +36,125 @@ JST = timezone(timedelta(hours=9))
 # 週の始まり（日曜 20:00 日本時間）。weekday は月曜 0 … 日曜 6
 WEEK_START_WEEKDAY = 6
 WEEK_START_HOUR = 20
+
+# 設定 usage_week_start の既定（今までの決め打ちと同じ）
+DEFAULT_WEEK_START = {"weekday": "sunday", "time": "20:00", "timezone": "+09:00"}
+
+WEEKDAY_NAMES = {
+    "monday": 0,
+    "mon": 0,
+    "tuesday": 1,
+    "tue": 1,
+    "wednesday": 2,
+    "wed": 2,
+    "thursday": 3,
+    "thu": 3,
+    "friday": 4,
+    "fri": 4,
+    "saturday": 5,
+    "sat": 5,
+    "sunday": 6,
+    "sun": 6,
+}
+
+_OFFSET_RE = re.compile(r"^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
+_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+class WeekRule:
+    """週の始まりの決め（曜日 0=月曜…6=日曜・時・分・タイムゾーン）。"""
+
+    __slots__ = ("weekday", "hour", "minute", "tz", "text")
+
+    def __init__(self, weekday, hour, minute, tz, text):
+        self.weekday = weekday
+        self.hour = hour
+        self.minute = minute
+        self.tz = tz
+        self.text = text
+
+    def __eq__(self, other):
+        return isinstance(other, WeekRule) and self.text == other.text
+
+    def __hash__(self):
+        return hash(self.text)
+
+    def __repr__(self):
+        return f"WeekRule({self.text})"
+
+
+def _parse_tz(value):
+    """タイムゾーン（"+09:00" の形か、IANA の名前 "Asia/Tokyo"）。読めなければ ValueError。"""
+    text = str(value or "").strip()
+    match = _OFFSET_RE.match(text)
+    if match:
+        sign, hours, minutes = match.groups()
+        delta = timedelta(hours=int(hours), minutes=int(minutes or 0))
+        if delta > timedelta(hours=14) or int(minutes or 0) > 59:
+            raise ValueError(f"usage_week_start の timezone {value!r} が範囲の外です")
+        return timezone(-delta if sign == "-" else delta)
+    if text.upper() in ("UTC", "Z", "GMT"):
+        return timezone.utc
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(text)
+    except Exception:
+        raise ValueError(
+            f"usage_week_start の timezone {value!r} が読めません"
+            '（"+09:00" の形か、"Asia/Tokyo" のような名前で書く。名前を使うには tzdata が要ることがある）'
+        )
+
+
+def parse_week_start(value):
+    """設定 usage_week_start を WeekRule にする（None・空は既定）。読めなければ ValueError（理由つき）。
+
+    形: {"weekday": "sunday"（名前か 0=月曜…6=日曜）, "time": "20:00", "timezone": "+09:00" か "Asia/Tokyo"}。
+    書かなかった鍵は既定（日曜・20:00・+09:00）。
+    """
+    if value in (None, ""):
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError(
+            'usage_week_start は {"weekday": "sunday", "time": "20:00", "timezone": "+09:00"} の形で書いてください'
+        )
+    unknown = set(value) - set(DEFAULT_WEEK_START)
+    if unknown:
+        raise ValueError(f"usage_week_start に知らない鍵があります: {sorted(unknown)}")
+    merged = dict(DEFAULT_WEEK_START, **value)
+    day = merged["weekday"]
+    if isinstance(day, int) and not isinstance(day, bool) and 0 <= day <= 6:
+        weekday = day
+    elif isinstance(day, str) and day.strip().lower() in WEEKDAY_NAMES:
+        weekday = WEEKDAY_NAMES[day.strip().lower()]
+    else:
+        raise ValueError(
+            f"usage_week_start の weekday {day!r} が読めません（sunday などの名前か、0=月曜…6=日曜）"
+        )
+    match = _TIME_RE.match(str(merged["time"]).strip())
+    if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+        raise ValueError(
+            f'usage_week_start の time {merged["time"]!r} が読めません（"20:00" の形）'
+        )
+    tz = _parse_tz(merged["timezone"])
+    hour, minute = int(match.group(1)), int(match.group(2))
+    text = f"{weekday}|{hour:02d}:{minute:02d}|{str(merged['timezone']).strip()}"
+    return WeekRule(weekday, hour, minute, tz, text)
+
+
+_warned_rules = set()
+
+
+def week_rule(settings=None):
+    """設定から週の始まり（読めなければ既定へ退き、理由を1回だけ出す）。settings を省くと既定。"""
+    try:
+        return parse_week_start((settings or {}).get("usage_week_start"))
+    except ValueError as e:
+        if str(e) not in _warned_rules:
+            _warned_rules.add(str(e))
+            print(f"[Usage] {e}。日曜 20:00（+09:00）で数えます", flush=True)
+        return parse_week_start(None)
+
 
 # 色を変える目安（settings.json の usage_warn_share_percent / usage_warn_context_tokens で変えられる）
 DEFAULT_WARN_SHARE_PERCENT = 5.0
@@ -57,24 +178,51 @@ MODEL_PRICES = {
 }
 
 
+# Bedrock の地域の頭（us.・eu.・apac.・global. 等）と anthropic. の頭、版の尾（-v1:0）
+_BEDROCK_HEAD_RE = re.compile(r"^(?:[a-z]{2,8}\.)?anthropic\.")
+_BEDROCK_TAIL_RE = re.compile(r"-v\d+(?::\d+)?$")
+
+
+def normalize_model(model):
+    """会話記録のモデル名を単価表の名前へ寄せる（Bedrock・Vertex の書き方をそろえる）。
+
+    - Bedrock: ``us.anthropic.claude-opus-4-8-20260101-v1:0`` や ARN（…/inference-profile/…）→ ``claude-opus-4-8``
+    - Vertex: ``claude-opus-4-8@20260101`` や ``publishers/anthropic/models/claude-…`` → ``claude-opus-4-8``
+    - 末尾の日付（-YYYYMMDD）と、文脈の長さの印（[1m]）は外す
+    """
+    if not model:
+        return model
+    name = str(model).strip().lower()
+    name = name.rsplit("/", 1)[-1]
+    name = name.split("@", 1)[0]
+    name = _BEDROCK_HEAD_RE.sub("", name)
+    name = _BEDROCK_TAIL_RE.sub("", name)
+    name = name.replace("[1m]", "")
+    head, _, tail = name.rpartition("-")
+    if head and len(tail) == 8 and tail.isdigit():
+        name = head
+    return name
+
+
 def model_price(model):
-    """モデルの単価。末尾の日付（-YYYYMMDD）は外して引く。無ければ None。"""
+    """モデルの単価。末尾の日付（-YYYYMMDD）・Bedrock・Vertex の書き方は外して引く（normalize_model）。無ければ None。"""
     if not model:
         return None
     if model in MODEL_PRICES:
         return MODEL_PRICES[model]
-    head, _, tail = model.rpartition("-")
-    if len(tail) == 8 and tail.isdigit():
-        return MODEL_PRICES.get(head)
-    return None
+    return MODEL_PRICES.get(normalize_model(model))
 
 
-def week_start(now=None):
-    """いま（または now）を含む週の始まり（直近の日曜 20:00 日本時間）を返す。"""
-    now = (now or datetime.now(JST)).astimezone(JST)
-    days_back = (now.weekday() - WEEK_START_WEEKDAY) % 7
+def week_start(now=None, rule=None):
+    """いま（または now）を含む週の始まりを返す（rule を省くと直近の日曜 20:00 日本時間）。"""
+    if rule is None:
+        tz, weekday, hour, minute = JST, WEEK_START_WEEKDAY, WEEK_START_HOUR, 0
+    else:
+        tz, weekday, hour, minute = rule.tz, rule.weekday, rule.hour, rule.minute
+    now = (now or datetime.now(tz)).astimezone(tz)
+    days_back = (now.weekday() - weekday) % 7
     start = (now - timedelta(days=days_back)).replace(
-        hour=WEEK_START_HOUR, minute=0, second=0, microsecond=0
+        hour=hour, minute=minute, second=0, microsecond=0
     )
     if start > now:
         start -= timedelta(days=7)
@@ -198,8 +346,10 @@ class UsageTracker:
             ``[(アカウントの名前, projects フォルダ), ...]`` を返すもの（アカウントごとの合計も出す）
     """
 
-    def __init__(self, projects_dir=CLAUDE_PROJECTS_DIR):
+    def __init__(self, projects_dir=CLAUDE_PROJECTS_DIR, week_rule_loader=None):
         self.projects_dir = projects_dir
+        # 週の始まりの決めを返す関数（数えるたびに呼ぶ。None なら日曜 20:00 日本時間）
+        self.week_rule_loader = week_rule_loader
         self._files = {}
         self._file_account = {}
         self._week_start = None
@@ -211,8 +361,14 @@ class UsageTracker:
 
     def refresh(self, now=None):
         """今週に書かれた会話記録の増えた分を読み、集計の写しを作り直す。"""
+        rule = None
+        if self.week_rule_loader is not None:
+            try:
+                rule = self.week_rule_loader()
+            except Exception as e:  # 設定の読み違いで集計を止めない
+                print(f"[Usage] 週の始まりの設定を読めません: {e}", flush=True)
         start = week_start(
-            datetime.fromtimestamp(now, JST) if now is not None else None
+            datetime.fromtimestamp(now, JST) if now is not None else None, rule
         )
         start_ts = start.timestamp()
         if self._week_start != start_ts:
@@ -325,36 +481,101 @@ class UsageTracker:
 
         末尾だけを読む。大きさと更新時刻が変わらなければ前の結果を使う。
         """
+        return self.context_info(transcript_path)[0]
+
+    def context_info(self, transcript_path):
+        """(最後の応答が読んだ文脈の大きさ, その応答のモデル名)。読めなければ (None, None)。
+
+        モデル名は文脈の上限を決めるのに使う（session_activity.resolve_context_window）。
+        """
         try:
             stat = os.stat(transcript_path)
-        except OSError:
-            return None
+        except (OSError, TypeError, ValueError):
+            return None, None
         cache_key = (stat.st_size, stat.st_mtime)
         cached = self._context_cache.get(transcript_path)
         if cached and cached[0] == cache_key:
-            return cached[1]
-        value = None
+            return cached[1], cached[2]
+        value = model = None
         try:
             with open(transcript_path, "rb") as f:
                 f.seek(max(0, stat.st_size - CONTEXT_TAIL_BYTES))
                 tail = f.read()
+                value, model = _last_context(reversed(tail.splitlines()))
+                if value is None and stat.st_size > CONTEXT_TAIL_BYTES:
+                    # 末尾の窓に応答が無い（長い道具の結果や内部の記録に押し出された）ときは、
+                    # 塊ごとに後ろ向きに先頭へ向けて探す（session_activity の読み方と同じ）
+                    value, model = _last_context(
+                        iter_lines_backward(f, 0, stat.st_size)
+                    )
         except OSError:
-            return None
-        for line in reversed(tail.splitlines()):
-            if b'"usage"' not in line or b'"assistant"' not in line:
+            return None, None
+        self._context_cache[transcript_path] = (cache_key, value, model)
+        return value, model
+
+
+# 後ろ向きに読む1回の大きさと、json として読む行の大きさの上限（応答の行はこれより短い）
+BACKWARD_CHUNK_BYTES = 1024 * 1024
+MAX_LINE_BYTES = 1024 * 1024
+
+
+def iter_lines_backward(f, low, size, chunk_bytes=BACKWARD_CHUNK_BYTES):
+    """[low, size) の完全な行を、新しいもの（末尾）から順に返す。
+
+    塊の境目で切れた行は前の塊とつなぐ。最後の改行より後（書きかけの行）は返さない。
+    low は行の始まり（0 など）であること。
+    """
+    carry = b""
+    pos = size
+    seen_newline = False
+    while pos > low:
+        start = max(low, pos - chunk_bytes)
+        f.seek(start)
+        buf = f.read(pos - start) + carry
+        pos = start
+        if not seen_newline:
+            cut = buf.rfind(b"\n")
+            if cut < 0:
+                carry = buf
                 continue
-            try:
-                record = json.loads(line)
-            except ValueError:
+            seen_newline = True
+            buf = buf[: cut + 1]
+        if start > low:
+            head = buf.find(b"\n")
+            if head < 0:
+                carry = buf
                 continue
-            if record.get("isSidechain"):
-                continue
-            found = usage_of(record)
-            if found:
-                value = context_of(found[2])
-                break
-        self._context_cache[transcript_path] = (cache_key, value)
-        return value
+            carry = buf[: head + 1]
+            body = buf[head + 1 :]
+        else:
+            carry = b""
+            body = buf
+        for line in reversed(body.splitlines()):
+            yield line
+
+
+def _last_context(lines):
+    """行（新しい順）から、最後の応答（サイドチェーンでない）の (文脈の大きさ, モデル名)。無ければ (None, None)。"""
+    for line in lines:
+        if len(line) > MAX_LINE_BYTES:
+            continue
+        if b'"usage"' not in line or b'"assistant"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("isSidechain"):
+            continue
+        found = usage_of(record)
+        if found:
+            # usage_of はモデル名の無い応答を claude-sonnet-5 とみなすので、記録にある名前だけを使う
+            message = record.get("message") or {}
+            model = (
+                message.get("model") if isinstance(message, dict) else None
+            ) or record.get("model")
+            return context_of(found[2]), model
+    return None, None
 
 
 class SessionLineage:

@@ -649,6 +649,264 @@ def send_line(pid, text, settle_sec=0.8, prefix="", keep_draft=False, check_only
         console.close()
 
 
+# 許可の確認の答えに打つキー（会話の画面の「はい／いいえ」・2026-11-15）。
+# はい＝選択肢の「1.」（claude の選択肢は番号のキーで選ばれる）、いいえ＝Esc（確認を閉じて断る）
+VK_ESCAPE = 0x1B
+ANSWER_KEYS = {"yes": ("1", 0x31), "no": ("\x1b", VK_ESCAPE)}
+
+# 許可の確認の選択肢の行（「❯ 1. Yes」「  2. Yes, and don't ask again …」）
+DIALOG_OPTION_PATTERN = re.compile(r"^[\s│\xa0]*(?:[❯>][\s\xa0]*)?1\.\s+\S")
+
+# 選択肢を探す画面の下からの行数
+DIALOG_SCAN_LINES = 40
+
+
+def dialog_visible(lines, state):
+    """許可の確認（番号つきの選択肢）が出ていて、入力欄は見えていないか。
+
+    入力欄が見えている（empty・draft）なら確認は出ていない。番号つきの「1.」の選択肢が
+    画面の下のほうに無ければ、別のダイアログ（/model の一覧等）かもしれないので出ていないとみなす。
+    """
+    if state != "missing":
+        return False
+    return any(DIALOG_OPTION_PATTERN.match(line) for line in lines[-DIALOG_SCAN_LINES:])
+
+
+# 「1.」の選択肢の文を取り出す形
+DIALOG_OPTION_TEXT = re.compile(r"^[\s│\xa0]*(?:[❯>][\s\xa0]*)?1\.\s+(.*?)[\s│\xa0]*$")
+
+# 選択肢の行（「2.」など）の形
+ANY_OPTION_PATTERN = re.compile(r"^(?:[❯>][\s\xa0]*)?\d+\.\s")
+
+# 箱の縦線・角・点線の縦線・溝（行の両端から落とす）。╎ は点線の箱の縦線、│ は複数行の command の左の溝
+# （claude 2.1.311 の本体: Ll＝borderStyle dashed・左右なし／Gi＝borderStyle single・左だけ・2026-11-15 に本体を grep して確かめた）
+BOX_EDGE_CHARS = "│┃║╎╭╮╰╯ \xa0"
+
+# 外の枠の横線（許可の確認の外枠は borderStyle round の上だけ＝「─」の行。点線 ╌┄ は道具の中身の箱で、外の枠ではない）
+OUTER_RULE_CHARS = set("─━═")
+
+# 箱の上の枠を探すとき、「1.」の行から上へ見る行数の上限
+BOX_SCAN_LINES = 40
+
+# これより短い目印は、箱の中のある行の全体と一致することを求める（短い語は何にでも当たるため・評価2周目 M-a）
+SHORT_NEEDLE_CHARS = 8
+
+
+def _box_text(line):
+    """行の両端の枠・溝・空白を落とした中身。"""
+    return line.strip(BOX_EDGE_CHARS)
+
+
+def _is_rule_text(text):
+    """外の枠の横線だけの行の中身か（「─」が3つ以上続き、ほかの字を持たない。点線 ╌ は含めない・評価3周目 H1）。"""
+    return len(text) >= 3 and set(text) <= OUTER_RULE_CHARS
+
+
+def _option_one_index(lines):
+    """画面の下のほうの「1.」の選択肢の行の添字（無ければ None）。"""
+    start = max(0, len(lines) - DIALOG_SCAN_LINES)
+    for i in range(len(lines) - 1, start - 1, -1):
+        if DIALOG_OPTION_TEXT.match(lines[i]):
+            return i
+    return None
+
+
+def dialog_box(lines):
+    """許可の確認の箱の、「1.」の行より上の中身の行（箱の上の枠の次の行から）。見つからなければ None。
+
+    「1.」の行から上へ、外の枠（「─」だけの行・角 ╭ の行）まで遡る。点線（╌）の行は道具の中身を囲う箱
+    （command・差分・URL）なので中身として読み飛ばす。入れ子の角の箱（下の角 ╰ から始まる）があれば、
+    その上の角 ╭ までは枠とみなさない。外の枠が BOX_SCAN_LINES 行の中に無ければ None
+    （確認の上に残る会話の行に目印を当てないため・評価2周目 H-a）。
+    """
+    index = _option_one_index(lines)
+    if index is None:
+        return None
+    depth = 0
+    for j in range(index - 1, max(-1, index - 1 - BOX_SCAN_LINES), -1):
+        raw = lines[j].lstrip(" \xa0│┃║╎")
+        text = _box_text(lines[j])
+        if raw.startswith("╰"):
+            depth += 1
+            continue
+        if raw.startswith("╭"):
+            if depth:
+                depth -= 1
+                continue
+            return lines[j + 1 : index]
+        if depth == 0 and _is_rule_text(text):
+            return lines[j + 1 : index]
+    return None
+
+
+def option_one_text(lines):
+    """画面の下のほうの「1.」の選択肢の文（無ければ None）。"""
+    index = _option_one_index(lines)
+    if index is None:
+        return None
+    return DIALOG_OPTION_TEXT.match(lines[index]).group(1).strip()
+
+
+def option_one_wrapped(lines):
+    """「1.」の選択肢の文が次の行へ折り返しているか（次の行が「2.」でも枠でも空でもない）。"""
+    index = _option_one_index(lines)
+    if index is None or index + 1 >= len(lines):
+        return False
+    following = _box_text(lines[index + 1])
+    if not following or _is_rule_text(following):
+        return False
+    return not ANY_OPTION_PATTERN.match(following)
+
+
+def is_plain_yes(text):
+    """選択肢の文が素の「はい」（"Yes"・"Yes."・"Yes!" だけ）か（評価2周目 M-b・許す側の一覧）。"""
+    return bool(text) and re.fullmatch(r"yes[.!]?", text.strip(), re.I) is not None
+
+
+def _squash(text):
+    """空白・枠の縦線・溝・点線を除き、区切りを / にして小文字にする（折り返し・字下げの違いを無視して照らすため）。"""
+    text = re.sub(r"[\s│┃║╎╌┄]+", "", str(text or ""))
+    return text.replace("\\", "/").lower()
+
+
+def _expect_list(expect):
+    """目印を {id, needles, basename} の並びにする（1つの dict・並びのどちらも受ける）。"""
+    items = expect if isinstance(expect, list) else [expect]
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        needles = item.get("needles")
+        if not isinstance(needles, list):
+            needles = [item.get("needle")]
+        out.append(
+            {
+                "id": item.get("tool_use_id"),
+                "needles": [str(n) for n in needles if isinstance(n, str) and n],
+                "basename": item.get("basename") or "",
+            }
+        )
+    return out
+
+
+def _needle_in_box(box, needle):
+    """目印1つが箱の中にあるか（8字未満は、ある行の全体との一致）。"""
+    squashed = _squash(needle)
+    if not squashed:
+        return False
+    if len(squashed) < SHORT_NEEDLE_CHARS:
+        return any(_squash(_box_text(line)) == squashed for line in box)
+    return squashed in _squash("\n".join(box))
+
+
+def match_expects(lines, expect):
+    """確認の箱の中に目印が当たる道具を探す。
+
+    Returns:
+        (box, matched, reason): box は箱の中の行（無ければ None）、matched は当たった目印の並び、
+        reason は1つも当たらないときの理由（box_not_found・no_needle・parent_missing・not_found）
+    """
+    box = dialog_box(lines)
+    if box is None:
+        return None, [], "box_not_found"
+    expects = _expect_list(expect)
+    if not any(e["needles"] for e in expects):
+        return box, [], "no_needle"
+    matched = [e for e in expects if any(_needle_in_box(box, n) for n in e["needles"])]
+    if matched:
+        return box, matched, None
+    # ファイル名だけは出ている（相対パスの親フォルダが画面に出ていない）か
+    names = [e["basename"] for e in expects if e["basename"]]
+    if any(_squash(n) and _squash(n) in _squash("\n".join(box)) for n in names):
+        return box, [], "parent_missing"
+    return box, [], "not_found"
+
+
+def matches_expect(lines, expect):
+    """確認の箱の中に、期待する道具の目印がちょうど1つ当たるか（match_expects の簡易版）。"""
+    _, matched, _ = match_expects(lines, expect)
+    return len(matched) == 1
+
+
+# 照らせなかった理由の言葉（断りの文に添える・評価3周目 L1）
+MISMATCH_REASONS = {
+    "box_not_found": "確認の箱の上の枠が見つかりません（大きな差分などで枠が画面の下から40行より上にある・画面が崩れている）",
+    "no_needle": "道具の入力から照らす目印を作れませんでした",
+    "parent_missing": "ファイル名は出ていますが、親フォルダが画面に出ていません（相対パスの表示）",
+    "not_found": "確認に出ている中身が、会話の画面で見た道具のものと一致しません",
+    "ambiguous": "並べて呼んだ道具のうち2つ以上が確認の中身に当たり、どれの確認か決められません",
+}
+
+
+def check_prompt(lines, state, expect):
+    """画面を読んだ結果（何も打たない・本物の許可待ちで確かめるため・評価3周目 H1）。"""
+    box, matched, reason = match_expects(lines, expect)
+    option = option_one_text(lines)
+    return {
+        "dialog": dialog_visible(lines, state),
+        "input_area": state,
+        "box": box,
+        "matched": [m["id"] for m in matched],
+        "reason": reason,
+        "option_one": option,
+        "plain_yes": is_plain_yes(option),
+        "wrapped": option_one_wrapped(lines),
+        "screen_tail": lines[-DIALOG_SCAN_LINES:],
+    }
+
+
+def answer_prompt(pid, answer, expect=None, settle_sec=0.8):
+    """許可の確認に答える（はい＝「1」・いいえ＝Esc）。確かめが通らなければ1打鍵も送らずに断る。
+
+    expect は目印1つ（dict）か、並べて呼んだ道具の目印の並び（tool_use_id つき）。並びのときは、
+    確認の箱の中に当たる目印がちょうど1つのときだけ答え、その tool_use_id を返す（評価3周目 M2）。
+    answer が "check" なら何も打たず、画面を読んだ結果（check_prompt）を返す。
+
+    打つのは1キーだけ。断る形（どれも何も打たない）:
+      - no_dialog: 入力欄が見えている・番号つきの選択肢が無い（確認が閉じた・別のダイアログ）
+      - mismatch: 確認の箱の中に目印が当たらない・2つ以上当たる・箱が見つからない（理由を文に添える）
+      - not_plain_yes: はいのときだけ。「1.」の文が素の Yes でない・次の行へ折り返している
+
+    Returns:
+        dict: answer のとき {"matched": 当たった tool_use_id か None}、check のとき check_prompt の結果
+    """
+    if answer not in ANSWER_KEYS and answer != "check":
+        raise SendError("invalid_answer", "答えは yes か no にしてください")
+    console = Console(pid)
+    try:
+        lines, state, _ = look(console)
+        if answer == "check":
+            return check_prompt(lines, state, expect)
+        if not dialog_visible(lines, state):
+            raise SendError(
+                "no_dialog",
+                "許可の確認が画面に見えないため、何も打ちませんでした。"
+                f"画面の末尾: {_screen_tail(lines)}",
+            )
+        _, matched, reason = match_expects(lines, expect)
+        if len(matched) > 1:
+            reason = "ambiguous"
+        if len(matched) != 1:
+            raise SendError(
+                "mismatch",
+                f"{MISMATCH_REASONS.get(reason, reason)}。何も打ちませんでした。"
+                f"画面の末尾: {_screen_tail(lines)}",
+            )
+        option = option_one_text(lines)
+        if answer == "yes" and (not is_plain_yes(option) or option_one_wrapped(lines)):
+            raise SendError(
+                "not_plain_yes",
+                f"「1.」の選択肢が「{option}」で、今回だけの許可ではない（か次の行へ続いている）ため打ちませんでした。"
+                "PC か claude.ai の画面で答えてください",
+            )
+        char, virtual_key = ANSWER_KEYS[answer]
+        console.write(key_records(char, virtual_key))
+        time.sleep(settle_sec)
+        return {"matched": matched[0]["id"]}
+    finally:
+        console.close()
+
+
 def wait_screen_stable(console, timeout=STABLE_TIMEOUT_SEC):
     """打った文字が描かれ（入力欄が空でなくなり）、画面が続けて同じになるまで待つ。
 
@@ -736,14 +994,23 @@ def main():
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         request = json.load(f)
     try:
-        send_line(
-            int(request["pid"]),
-            request["text"],
-            prefix=request.get("prefix") or "",
-            keep_draft=bool(request.get("keep_draft")),
-            check_only=bool(request.get("check_only")),
-        )
+        result = None
+        if request.get("answer"):
+            # 許可の確認への答え（1キーだけ・本文は打たない）。check は何も打たずに画面を読んだ結果を返す
+            result = answer_prompt(
+                int(request["pid"]), request["answer"], request.get("expect")
+            )
+        else:
+            send_line(
+                int(request["pid"]),
+                request["text"],
+                prefix=request.get("prefix") or "",
+                keep_draft=bool(request.get("keep_draft")),
+                check_only=bool(request.get("check_only")),
+            )
         payload = {"ok": True}
+        if result is not None:
+            payload["result"] = result
     except SendError as e:
         payload = {"ok": False, "code": e.code, "error": str(e)}
     except Exception as e:  # 応答が無いと呼び出し側は時間切れまで待たされるため全て返す

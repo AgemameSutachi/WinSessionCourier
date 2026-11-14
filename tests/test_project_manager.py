@@ -980,7 +980,9 @@ class TestGenerateProjectNamePayload(unittest.TestCase):
             return _FakeResponse({"response": "sample-web-tool"})
 
         with mock.patch.object(pm.urllib.request, "urlopen", fake_urlopen):
-            name, err = pm.generate_project_name("定価で買う手段を探す", settings)
+            name, err = pm.generate_project_name(
+                "定価で買う手段を探す", dict(settings, naming_backend="ollama")
+            )
         return sent["payload"], name, err
 
     def test_default_model_is_qwen35_9b(self):
@@ -1007,7 +1009,9 @@ class TestGenerateProjectNamePayload(unittest.TestCase):
             )
 
         with mock.patch.object(pm.urllib.request, "urlopen", fake_urlopen):
-            name, err = pm.generate_project_name("命名の材料", {})
+            name, err = pm.generate_project_name(
+                "命名の材料", {"naming_backend": "ollama"}
+            )
         self.assertTrue(name.startswith("project-"))
         self.assertIn("HTTP 404", err)
         self.assertIn('model "qwen3.5:9b" not found', err)

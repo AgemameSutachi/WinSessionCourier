@@ -56,6 +56,10 @@ HANDOFF_PATH_MAX_LEN = 680
 
 # ドライブ文字で始まる Windows の絶対パスだけを受ける（UNC で外の共有へつなぎに行かない）
 HANDOFF_PATH_PATTERN = re.compile(r"[A-Za-z]:[\\/]")
+# Windows 以外（第2段の Linux 対応）では、/ で始まる POSIX の絶対パスも受ける（// で始まるものは受けない）。
+# Windows では今までどおりドライブ文字で始まるものだけ（/foo は今のドライブの直下を指してしまうため）
+POSIX_HANDOFF_PATH_PATTERN = re.compile(r"/(?![/\\])")
+IS_POSIX = os.name != "nt"
 
 # /clear の後に送る本文。{path} に引き継ぎファイルの絶対パスが入る
 RESUME_TEXT = (
@@ -88,6 +92,285 @@ AUTOMATED_PREFIXES = (
     "自動の区切りです。",
 )
 
+# --- 設定（config/settings.json）----------------------------------------------
+# 引き継ぎファイルの名前・/clear の後の本文・区切りの依頼の文は設定で差し替えられる
+# （作者のグローバル CLAUDE.md の習慣に左右されずに区切れるように・2026-11-15）。
+# 既定は今までの値。本アプリの外からも読めるよう、ここで設定ファイルを直接読む
+# （session_manager.inbox_enabled と同じ形。送るたび・記録の1件ごとに開き直さないよう覚える）
+SETTINGS_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "config", "settings.json"
+)
+# 設定ファイルの更新時刻を確かめる間隔（秒）。記録の1件ごとに stat しないため
+SETTINGS_RECHECK_SEC = 2.0
+
+DEFAULT_HANDOFF_FILE = "NOW.md"
+DEFAULT_HANDOFF_FALLBACK = "README.md"
+# 差し替えた文の頭（{path} 等の前）の最低の長さ（空白を除いた字数）。頭で自動の文を見分けるので、
+# 短すぎると人の発言まで自動の文と取り違える
+MIN_TEXT_HEAD_CHARS = 6
+
+
+def _read_settings_file(path):
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+_settings_cache = {"path": None, "mtime": None, "checked": 0.0, "data": {}, "cfg": None}
+_settings_lock = threading.Lock()
+
+
+def reset_settings_cache():
+    """覚えた設定を捨てる（試験用）。"""
+    with _settings_lock:
+        _settings_cache.update(path=None, mtime=None, checked=0.0, data={}, cfg=None)
+
+
+def app_settings():
+    """config/settings.json の中身（読めなければ空の dict）。
+
+    更新時刻が変わったときだけ読み直す。確かめるのも SETTINGS_RECHECK_SEC に1回まで
+    （置き場 SETTINGS_FILE が替われば、すぐ読み直す）。
+    """
+    path = SETTINGS_FILE
+    now = time.monotonic()
+    with _settings_lock:
+        cache = _settings_cache
+        if cache["path"] == path and now - cache["checked"] < SETTINGS_RECHECK_SEC:
+            return cache["data"]
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = None
+        if cache["path"] != path or cache["mtime"] != mtime:
+            cache["data"] = _read_settings_file(path) if mtime is not None else {}
+            cache["mtime"] = mtime
+            cache["path"] = path
+            cache["cfg"] = None
+        cache["checked"] = now
+        return cache["data"]
+
+
+def _valid_file_name(value):
+    """作業場の直下に置くファイルの名前として使えるか（区切り・.. ・制御文字を含まない）。"""
+    return (
+        isinstance(value, str)
+        and value.strip() == value
+        and value not in ("", ".", "..")
+        and not any(ch in value for ch in '/\\:*?"<>|')
+        and not any(ord(ch) < 32 for ch in value)
+        and len(value) <= 100
+    )
+
+
+def _text_head(template, marks):
+    """文のうち、最初の置き換えの印（marks のどれか）より前。印が無ければ全体。"""
+    cut = len(template)
+    for mark in marks:
+        found = template.find(mark)
+        if found >= 0:
+            cut = min(cut, found)
+    return template[:cut]
+
+
+def _template(settings, key, default, required, marks, warnings):
+    """差し替えの文を読む。使えなければ既定に戻し、理由を warnings に足す。
+
+    required: 文に入っていなければならない印のどれか（例 ("{path}",)）
+    """
+    value = settings.get(key)
+    if value is None or value == default:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        warnings.append(f"{key} が文字列でないか空なので既定の文を使います")
+        return default
+    if not any(mark in value for mark in required):
+        warnings.append(f"{key} に {'か '.join(required)} が無いので既定の文を使います")
+        return default
+    head = _text_head(value, marks).strip()
+    if len(head) < MIN_TEXT_HEAD_CHARS:
+        warnings.append(
+            f"{key} の頭（{marks[0]} 等より前）が {MIN_TEXT_HEAD_CHARS} 字より短いので既定の文を使います"
+            "（頭で自動の文を見分けるため）"
+        )
+        return default
+    return value
+
+
+# 区切りの依頼の文で使える置き換えの印（auto_clear.trigger_text が埋める）
+REQUEST_TEXT_MARKS = (
+    "{command}",
+    "{python}",
+    "{tool}",
+    "{port}",
+    "{handoff}",
+    "{handoff_file}",
+)
+
+
+def text_config(settings=None):
+    """引き継ぎの名前・本文・依頼の文などの設定を、使える形にそろえて返す。
+
+    settings を省くと config/settings.json を読む（覚えた値を返す）。おかしな値は既定に戻し、
+    理由を warnings に入れる（区切りの流れは止めない）。
+
+    Returns:
+        dict: handoff_file / handoff_fallback（None なら後ろ盾なし）/ create_handoff_file /
+        resume_text / auto_resume_text（{path} に引き継ぎのパス）/ request_text /
+        request_background_text（{count}）/ idle_stable_sec / automated_prefixes /
+        resume_heads / warnings
+    """
+    if settings is None:
+        data = app_settings()
+        with _settings_lock:
+            if _settings_cache["cfg"] is not None and _settings_cache["data"] is data:
+                return _settings_cache["cfg"]
+        cfg = _build_text_config(data)
+        with _settings_lock:
+            if _settings_cache["data"] is data:
+                _settings_cache["cfg"] = cfg
+        return cfg
+    return _build_text_config(settings if isinstance(settings, dict) else {})
+
+
+def _build_text_config(settings):
+    # 依頼の文の既定は auto_clear にある（循環を避けて遅れて読む）
+    import auto_clear
+
+    warnings = []
+    handoff_file = settings.get("handoff_file", DEFAULT_HANDOFF_FILE)
+    if not _valid_file_name(handoff_file):
+        warnings.append(
+            f"handoff_file={handoff_file!r} はファイルの名前として使えないので "
+            f"{DEFAULT_HANDOFF_FILE} を使います"
+        )
+        handoff_file = DEFAULT_HANDOFF_FILE
+    fallback = settings.get("handoff_fallback", DEFAULT_HANDOFF_FALLBACK)
+    if fallback in (None, "", False):
+        # 空にすると後ろ盾なし（引き継ぎファイルが無いか空なら断る）
+        fallback = None
+    elif not _valid_file_name(fallback):
+        warnings.append(
+            f"handoff_fallback={fallback!r} はファイルの名前として使えないので "
+            f"{DEFAULT_HANDOFF_FALLBACK} を使います"
+        )
+        fallback = DEFAULT_HANDOFF_FALLBACK
+    if fallback is not None and fallback.lower() == handoff_file.lower():
+        fallback = None
+    resume_text = _template(
+        settings,
+        "self_clear_resume_text",
+        RESUME_TEXT,
+        ("{path}",),
+        ("{path}",),
+        warnings,
+    )
+    auto_resume_text = _template(
+        settings,
+        "self_clear_auto_resume_text",
+        AUTO_RESUME_TEXT,
+        ("{path}",),
+        ("{path}",),
+        warnings,
+    )
+    request_text = _template(
+        settings,
+        "auto_clear_request_text",
+        auto_clear.TRIGGER_TEXT,
+        ("{command}", "{tool}"),
+        REQUEST_TEXT_MARKS,
+        warnings,
+    )
+    background_text = settings.get(
+        "auto_clear_request_background_text", auto_clear.TRIGGER_BACKGROUND_TEXT
+    )
+    if not isinstance(background_text, str):
+        warnings.append(
+            "auto_clear_request_background_text が文字列でないので既定の文を使います"
+        )
+        background_text = auto_clear.TRIGGER_BACKGROUND_TEXT
+    try:
+        idle_stable = float(settings.get("self_clear_idle_stable_sec", IDLE_STABLE_SEC))
+        if not idle_stable >= 0:  # NaN・負は既定
+            raise ValueError
+    except (TypeError, ValueError):
+        warnings.append("self_clear_idle_stable_sec が使えないので既定の秒数を使います")
+        idle_stable = IDLE_STABLE_SEC
+    # 自動の文の頭: 既定の頭に、差し替えた文の頭を足す（過去の会話記録の既定の文も見分け続ける）
+    prefixes = list(AUTOMATED_PREFIXES)
+    for text, marks in (
+        (resume_text, ("{path}",)),
+        (auto_resume_text, ("{path}",)),
+        (request_text, REQUEST_TEXT_MARKS),
+    ):
+        head = _text_head(text, marks).lstrip()
+        if head and not head.startswith(tuple(prefixes)):
+            prefixes.append(head)
+    heads = [RESUME_TEXT.split("{path}")[0], AUTO_RESUME_TEXT.split("{path}")[0]]
+    for text in (resume_text, auto_resume_text):
+        head = text.split("{path}")[0].lstrip()
+        if head not in heads:
+            heads.append(head)
+    return {
+        "handoff_file": handoff_file,
+        "handoff_fallback": fallback,
+        "create_handoff_file": settings.get("create_handoff_file", True) is not False,
+        "resume_text": resume_text,
+        "auto_resume_text": auto_resume_text,
+        "request_text": request_text,
+        "request_background_text": background_text,
+        "idle_stable_sec": idle_stable,
+        "automated_prefixes": tuple(prefixes),
+        "resume_heads": tuple(heads),
+        "warnings": warnings,
+    }
+
+
+def automated_prefixes():
+    """本アプリが打鍵で送る自動の文の頭（既定の頭と、設定で差し替えた文の頭）。"""
+    return text_config()["automated_prefixes"]
+
+
+def resume_heads():
+    """/clear の後に送る本文の頭（既定の2つと、設定で差し替えた文の頭）。"""
+    return text_config()["resume_heads"]
+
+
+def handoff_names(settings=None):
+    """--handoff を省いたときに探す引き継ぎファイル [(名前, 出どころ)]（前から順に）。
+
+    出どころは今までどおり "now"（handoff_file）/ "readme"（handoff_fallback）。
+    """
+    cfg = text_config(settings)
+    names = [(cfg["handoff_file"], "now")]
+    if cfg["handoff_fallback"]:
+        names.append((cfg["handoff_fallback"], "readme"))
+    return tuple(names)
+
+
+def fill_path(template, path):
+    """本文の {path} に引き継ぎのパスを入れる（ほかの { } はそのまま残す）。"""
+    return template.replace("{path}", str(path))
+
+
+def resume_text_for(path, auto=False):
+    """/clear の後に送る本文。差し替えた文が長すぎて貼り付け扱いになるなら既定の文に戻す。"""
+    cfg = text_config()
+    template = cfg["auto_resume_text"] if auto else cfg["resume_text"]
+    default = AUTO_RESUME_TEXT if auto else RESUME_TEXT
+    text = fill_path(template, path)
+    if template != default and len(text) > sm.PASTE_THRESHOLD_CHARS:
+        safe_console.say(
+            f"[SelfClear] 設定の本文が {sm.PASTE_THRESHOLD_CHARS} 字を超えるので既定の文で送ります",
+            flush=True,
+        )
+        text = fill_path(default, path)
+    return text
+
+
 # /clear だけ済んで本文が届かなかったとき、本文だけを送り直す回数
 RESEND_ATTEMPTS = 3
 
@@ -114,9 +397,10 @@ TOOL_CALL_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-# --handoff を省いたときに、会話の cwd の直下から探す引き継ぎファイル（前から順に）。
+# --handoff を省いたときに、会話の cwd の直下から探す引き継ぎファイルの既定（前から順に）。
 # NOW.md が管理側の役とそろえた置き場（2026-10-17 利用者の依頼）。
-# README.md は移行中の子が区切りを断られないための後ろ盾
+# README.md は移行中の子が区切りを断られないための後ろ盾。
+# 設定 handoff_file / handoff_fallback で替えられる（使うのは handoff_names()）
 DEFAULT_HANDOFF_NAMES = (("NOW.md", "now"), ("README.md", "readme"))
 COMMAND_TOOLS = ("Bash", "PowerShell")
 
@@ -463,8 +747,8 @@ def _queued_prompt(record):
 
 
 def _is_automated(content):
-    """本アプリが打鍵で送った自動の文か（頭の文で見分ける）。"""
-    return _prompt_text(content).lstrip().startswith(AUTOMATED_PREFIXES)
+    """本アプリが打鍵で送った自動の文か（頭の文で見分ける。設定で差し替えた文の頭も認める）。"""
+    return _prompt_text(content).lstrip().startswith(automated_prefixes())
 
 
 def is_human_utterance(record):
@@ -544,8 +828,11 @@ def last_human_epoch(session_id):
 def validate_handoff(path):
     """引き継ぎファイルのパスを確かめ、絶対パスにそろえて返す。
 
+    Windows ではドライブ文字で始まる絶対パスだけ、Windows 以外では / で始まる POSIX の
+    絶対パスも受ける（// で始まるもの・UNC は受けない）。
+
     Raises:
-        SelfClearError: 文字列でない・ドライブ文字で始まる絶対パスでない・制御文字を含む・
+        SelfClearError: 文字列でない・絶対パスでない・制御文字を含む・
             長すぎる・ファイルが無い
     """
     if not isinstance(path, str) or not path.strip():
@@ -557,7 +844,12 @@ def validate_handoff(path):
         )
     if any(ord(ch) < 32 for ch in path):
         raise SelfClearError("引き継ぎファイルのパスに改行などの制御文字は使えません")
-    if not HANDOFF_PATH_PATTERN.match(path):
+    if not is_absolute_handoff(path):
+        if IS_POSIX:
+            raise SelfClearError(
+                "引き継ぎファイルは / で始まる絶対パス（例 /home/me/work/handoff.md）で"
+                f"指定してください: {path}"
+            )
         raise SelfClearError(
             "引き継ぎファイルはドライブ文字で始まる絶対パス（例 C:/work/handoff.md）で"
             f"指定してください: {path}"
@@ -566,6 +858,13 @@ def validate_handoff(path):
     if not os.path.isfile(path):
         raise SelfClearError(f"引き継ぎファイルが見つかりません: {path}")
     return path
+
+
+def is_absolute_handoff(path):
+    """引き継ぎのパスとして受ける絶対パスの形か（Windows はドライブ文字、ほかは POSIX も）。"""
+    if HANDOFF_PATH_PATTERN.match(path):
+        return True
+    return IS_POSIX and bool(POSIX_HANDOFF_PATH_PATTERN.match(path))
 
 
 def _has_text(path):
@@ -583,7 +882,8 @@ def _has_text(path):
 def default_handoff(cwd):
     """--handoff を省いたときの引き継ぎファイルを、会話の cwd の直下から選ぶ。
 
-    NOW.md があればそれ、無く README.md があればそれ（移行中の後ろ盾）。
+    設定 handoff_file（既定 NOW.md）があればそれ、無く handoff_fallback（既定 README.md）が
+    あればそれ（移行中の後ろ盾。空にすると後ろ盾なし）。
     中身が空（空白だけ）のファイルは無いものとして次へ回る（作成の口は空の NOW.md を
     置くので、子が書く前に区切っても README.md の「最初の指示」を読めるように・2026-11-03）。
 
@@ -599,14 +899,16 @@ def default_handoff(cwd):
             "--handoff で引き継ぎファイルを指定してください"
         )
     folder = os.path.normpath(cwd.strip())
-    for file_name, source in DEFAULT_HANDOFF_NAMES:
+    candidates = handoff_names()
+    for file_name, source in candidates:
         path = os.path.join(folder, file_name)
         if os.path.isfile(path) and _has_text(path):
             return path, source
-    names = "・".join(name for name, _ in DEFAULT_HANDOFF_NAMES)
+    names = "・".join(name for name, _ in candidates)
     raise SelfClearError(
         f"既定の引き継ぎファイル（{names}）が {folder} の直下に無いか、中身が空です。"
-        "NOW.md に引き継ぎを書いてから打ち直すか、--handoff で引き継ぎファイルを指定してください"
+        f"{candidates[0][0]} に引き継ぎを書いてから打ち直すか、"
+        "--handoff で引き継ぎファイルを指定してください"
     )
 
 
@@ -755,6 +1057,8 @@ def request_self_clear(caller, handoff, wait_sec=None, start_worker=True):
         "quiet_until_epoch": quiet_until,
         # ここより後ろに新しい仕事が載ったら送らない（superseded）
         "offsets": offsets,
+        # 入力待ちがこれだけ続いたら送る（設定 self_clear_idle_stable_sec・予約のときに決める）
+        "idle_stable_sec": text_config()["idle_stable_sec"],
     }
     with _lock:
         _raise_if_reserved(_pending.get(str(pid)))
@@ -890,9 +1194,9 @@ def _wait_ready(reservation, session_id, sleep, clock, delivered_text=None):
             # 裏の仕事を持った入力待ち（shell）も含む。裏の仕事は /clear の後も続く
             if idle_since is None:
                 idle_since = clock()
-            elif clock() - idle_since >= IDLE_STABLE_SEC and clock() >= reservation.get(
-                "quiet_until_epoch", 0
-            ):
+            elif clock() - idle_since >= reservation.get(
+                "idle_stable_sec", IDLE_STABLE_SEC
+            ) and clock() >= reservation.get("quiet_until_epoch", 0):
                 # 人の最後の発言から10分たつまでは送らない（その間に人が話せば superseded）
                 return None
         else:
@@ -919,8 +1223,8 @@ def _watch(reservation, sleep=time.sleep, clock=time.time):
         （/clear だけ済んで本文を届けられなかった）/ failed / cancelled
     """
     pid = reservation["pid"]
-    template = AUTO_RESUME_TEXT if reservation.get("auto") else RESUME_TEXT
-    text = template.format(path=reservation["handoff"])
+    # 本文は設定で差し替えられる（self_clear_resume_text / self_clear_auto_resume_text）
+    text = resume_text_for(reservation["handoff"], auto=bool(reservation.get("auto")))
     session_id = reservation["session_id"]
     cleared = False
     resend_failures = 0

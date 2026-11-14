@@ -13,7 +13,8 @@
     (2) 止まった時間: 最後の応答から idle_minutes 分たち、文脈が idle_tokens を超える
     どちらも、人の最後の発言から10分（self_clear.HUMAN_QUIET_SEC）は当てない。本アプリが送った
     自動の文は人の発言に数えない（self_clear.is_human_utterance）。
-    どちらも、最後の応答から58分未満（読み直しの控え＝プロンプトキャッシュが生きている間）だけ。
+    どちらも、最後の応答から58分未満（読み直しの控え＝プロンプトキャッシュが生きている間）だけ
+    （寿命は設定 prompt_cache_ttl_minutes・既定60分。締め切りは寿命の2分前）。
     控えが切れた後に送ると、依頼の1往復そのものが大きな文脈の読み直しになるため。
     どちらも、会話の最初の応答から文脈が min_growth_tokens 以上伸びたものだけ。区切って引き継ぎを
     読んだだけの会話（約6.1〜6.4万→6.4〜7万）を区切り直しても同じ大きさに戻るだけなので
@@ -71,13 +72,25 @@ DEFAULT_HUMAN_QUIET_MINUTES = 15
 DEFAULT_HANDOFF_WAIT_MINUTES = 30
 
 # プロンプトキャッシュの寿命（分）。規則はこれより前に当てる。
-# 見回りの間隔と送るのにかかる時間を見込んで、寿命の少し前で締め切る
+# 見回りの間隔と送るのにかかる時間を見込んで、寿命の少し前で締め切る。
+# 寿命は設定 prompt_cache_ttl_minutes で替えられる（サブスクリプションは1時間。API キーで使うなら
+# 既定の寿命の 5 分にする想定）。下の2つは既定の寿命での値（config_from が寿命から決め直す）
 CACHE_TTL_MINUTES = 60
 IDLE_RULE_MARGIN_MINUTES = 2
 CACHE_DEADLINE_MINUTES = CACHE_TTL_MINUTES - IDLE_RULE_MARGIN_MINUTES
 
+
+def cache_deadline(ttl_minutes):
+    """寿命 ttl_minutes 分のとき、規則を当てる締め切り（最後の応答からの分）。
+
+    寿命の IDLE_RULE_MARGIN_MINUTES 分前。寿命が短く余裕を引くと半分を切るときは、寿命の半分。
+    """
+    return max(ttl_minutes - IDLE_RULE_MARGIN_MINUTES, ttl_minutes / 2.0)
+
+
 # 応答を終えた直後は Stop フックの差し戻しで作業へ戻ることがあるので、
-# 入力待ちがこれだけ続いてから (1) を当てる（秒）
+# 入力待ちがこれだけ続いてから (1) を当てる（秒）。設定 auto_clear_settle_sec で替えられる
+# （差し戻しのフックが無ければ短くしても害はない）
 SETTLE_SEC = 120
 
 # 見回りの間隔（秒）
@@ -85,13 +98,38 @@ POLL_SEC = 60
 
 # 送る本文（利用者の決定・2026-10-12。AI 自身に「残す」を選ばせる文は入れない）。
 # 道具の打ち方を添える: 添えないと、/clear で前の指示を失った子が道具の場所を推測で作り、
-# 存在しないパスを打って止まった（2026-10-12 試験・haiku）。照合は先頭40字で行うので、
-# 先頭は変えないこと
+# 存在しないパスを打って止まった（2026-10-12 試験・haiku）。自動の文かは頭（「自動の区切りです。」・
+# self_clear.AUTOMATED_PREFIXES）で見分けるので、頭は変えないこと。
+# 作者のグローバル CLAUDE.md（引き継ぎを NOW.md に書き、予約し、作業を足さずに終える）を読んでいない子でも
+# （作者の環境の継続フック向けの「『続けます』で終えない」は、フックの無い環境で意味を持たないので文に入れない・2026-11-15 利用者の指摘）
+# この文だけで区切れるよう、何を・どこへ書き、どう予約し、どう終えるかまで書く（2026-11-15・利用者
+# 「グローバルのclaude.mdに左右されずに区切りとかできるか」）。
+# 設定 auto_clear_request_text で差し替えられる。置き換えの印: {command}（予約のコマンド全体）・
+# {handoff}（会話のフォルダ直下の引き継ぎファイルの絶対パス）・{handoff_file}（その名前）・
+# {python}・{tool}・{port}。{command} か {tool} のどちらかが要る
 TRIGGER_TEXT = (
     "自動の区切りです。引き継ぎを書いて予約し、ターンを終えてください。"
-    "予約の打ち方: {python} {tool} --url http://127.0.0.1:{port} "
-    "--handoff <引き継ぎファイルの絶対パス（/ 区切り）>。"
-    "途中の作業は、続けてよいか（人に止められた・返事待ち等）も引き継ぎに書いてください。"
+    "(1) 下の --handoff のファイルに、次の会話がそれだけ読めば続けられるよう、"
+    "済んだこと・残り（次にやること）・待っている相手（誰の何を）・走っている裏の仕事を書く。"
+    "途中の作業は、続けてよいか（人に止められた・返事待ち等）も書く。"
+    "(2) 自分の Bash か PowerShell から1回だけ打つ（裏で走らせない）: {command}"
+    "（別のファイルに書いたなら --handoff をその絶対パス（/ 区切り）に替える）。"
+    "(3) 終了コード 0 か 3（予約済み）なら作業を足さず、済んだことを短く書いてターンを終える"
+    "（ターンが終わって入力待ちになると区切られる）。1 なら区切らずに続けてよい。"
+    "2 なら出た理由を読み、コマンドを直して1回だけ打ち直す。"
+)
+# 既定の文が貼り付けになる長さ（sm.PASTE_THRESHOLD_CHARS 超）のときの短い形（深い cwd・長い Python のパス・
+# 裏の仕事の一文で 800 字を超えると、前置きの無い貼り付けになり頭で自動の文と見分けられないため・評価1周目の中）。
+# 頭（照合に使う）は TRIGGER_TEXT と同じ
+TRIGGER_TEXT_SHORT = (
+    "自動の区切りです。引き継ぎを書いて予約し、ターンを終えてください。"
+    "(1) 会話のフォルダ直下の {handoff_file} に、済んだこと・残り・待っている相手・裏の仕事・続けてよいかを書く。"
+    "(2) Bash か PowerShell から1回だけ打つ: {command} 。"
+    "(3) 終了コード 0・3 なら作業を足さず短く書いて終える（入力待ちになると区切られる）。1 なら続けてよい。2 なら理由を読み直して1回だけ打ち直す。"
+)
+TRIGGER_BACKGROUND_SHORT = (
+    "裏の仕事が{count}件走っているとみています。区切っても止まらないので、"
+    "それぞれの id・目的・知らせが来たらすることも引き継ぎに書いてください。"
 )
 # 裏の仕事が走っている子へ足す一文（管理役の承認・2026-11-03 伝言 80e864df88e2・f4b3ddba8058）。
 # 裏の Bash・Monitor・セッションの Cron・サブエージェント・起床の予約は /clear の後も続き、終わりの知らせや
@@ -108,16 +146,77 @@ REQUEST_TOOL = os.path.join(
 ).replace("\\", "/")
 
 
-def trigger_text(port, python=None, background=0):
+def _fill(template, values):
+    """文の置き換えの印（{名前}）を埋める。知らない { } はそのまま残す（利用者の文で落ちない）。"""
+    for key, value in values.items():
+        template = template.replace("{" + key + "}", str(value))
+    return template
+
+
+def handoff_target(cwd, handoff_file=None):
+    """依頼の文に書く引き継ぎファイルの絶対パス（/ 区切り）。cwd が分からなければ目安の書き方。"""
+    name = handoff_file or self_clear.DEFAULT_HANDOFF_FILE
+    if not isinstance(cwd, str) or not cwd.strip():
+        return f"<作業フォルダ>/{name}"
+    return os.path.join(os.path.normpath(cwd.strip()), name).replace("\\", "/")
+
+
+def trigger_text(port, python=None, background=0, cwd=None, config=None):
     """送る本文（道具の打ち方つき）。python は省略で本アプリの Python。
 
     background: 走っている裏の仕事の数。1以上なら引き継ぎに裏の仕事を書かせる一文を末尾に足す
     （先頭は照合に使うので変えない）。
+    cwd: 子の会話のフォルダ（引き継ぎファイルの置き場を文に書く）。
+    config: config_from の結果（差し替えの文・引き継ぎの名前）。省略で既定の文。
+    差し替えた文が貼り付け扱いになる長さ（sm.PASTE_THRESHOLD_CHARS 超）なら既定の文に戻す
+    （貼り付けになると頭で自動の文と見分けられないため）。
     """
     python = (python or sys.executable).replace("\\", "/")
-    text = TRIGGER_TEXT.format(python=python, tool=REQUEST_TOOL, port=int(port))
-    if background:
-        text += TRIGGER_BACKGROUND_TEXT.format(count=int(background))
+    config = config or {}
+    handoff = handoff_target(cwd, config.get("handoff_file"))
+    command = f"{python} {REQUEST_TOOL} --url http://127.0.0.1:{int(port)} --handoff {handoff}"
+    values = {
+        "command": command,
+        "python": python,
+        "tool": REQUEST_TOOL,
+        "port": int(port),
+        "handoff": handoff,
+        "handoff_file": config.get("handoff_file") or self_clear.DEFAULT_HANDOFF_FILE,
+    }
+
+    def build(request, background_text):
+        text = _fill(request, values)
+        if background:
+            text += _fill(background_text, {"count": int(background)})
+        return text
+
+    request = config.get("request_text") or TRIGGER_TEXT
+    background_text = config.get("request_background_text")
+    if background_text is None:
+        background_text = TRIGGER_BACKGROUND_TEXT
+    text = build(request, background_text)
+    custom = request != TRIGGER_TEXT or background_text != TRIGGER_BACKGROUND_TEXT
+    limit = sm.PASTE_THRESHOLD_CHARS
+    if custom and len(text) > limit:
+        safe_console.say(
+            f"[AutoClear] 設定の依頼の文が {limit} 字を超えるので既定の文で送ります",
+            flush=True,
+        )
+        text = build(TRIGGER_TEXT, TRIGGER_BACKGROUND_TEXT)
+    if len(text) > limit:
+        # 既定の文でも長い（深い cwd・長いパス・裏の仕事の一文）: 短い形へ落とす
+        text = build(TRIGGER_TEXT_SHORT, TRIGGER_BACKGROUND_SHORT)
+    if len(text) > limit:
+        # まだ長い: --handoff を省く（道具は会話のフォルダ直下の引き継ぎファイルを使う）
+        values["command"] = (
+            f"{python} {REQUEST_TOOL} --url http://127.0.0.1:{int(port)}"
+        )
+        text = build(TRIGGER_TEXT_SHORT, TRIGGER_BACKGROUND_SHORT)
+    if len(text) > limit:
+        safe_console.say(
+            f"[AutoClear] 依頼の文を {limit} 字以内に収められません（{len(text)} 字・Python か道具のパスが長い）",
+            flush=True,
+        )
     return text
 
 
@@ -227,15 +326,41 @@ def config_from(settings):
             return default
 
     mode = settings.get("auto_clear_mode")
+    ttl = number("prompt_cache_ttl_minutes", CACHE_TTL_MINUTES, float)
+    deadline = cache_deadline(ttl)
     idle_minutes = number("auto_clear_idle_minutes", DEFAULT_IDLE_MINUTES, float)
-    warnings = []
-    if idle_minutes >= CACHE_DEADLINE_MINUTES:
-        # 控えの締め切り以降では (2) が一度も当たらないので、締め切りの1分前に丸める
+    explicit_idle = idle_minutes != DEFAULT_IDLE_MINUTES
+    texts = self_clear.text_config(settings)
+    warnings = list(texts["warnings"])
+    if idle_minutes >= deadline:
+        if explicit_idle and deadline - 1 > 0:
+            # 利用者が分数を決めた (2) は、控えの締め切り以降では一度も当たらないので、締め切りの1分前に丸める
+            warnings.append(
+                f"auto_clear_idle_minutes={idle_minutes:g} は控えの締め切り"
+                f"（{deadline:g} 分）以降なので {deadline - 1:g} 分として扱います"
+            )
+            idle_minutes = deadline - 1
+        else:
+            # 既定の50分が寿命（prompt_cache_ttl_minutes）の締め切りに収まらない（API キーの5分など）。
+            # 丸めると止まって数分の子へ毎回依頼が飛ぶので、止まった時間の規則は働かせない
+            warnings.append(
+                f"控えの寿命 {ttl:g} 分では止まった時間の規則（{idle_minutes:g} 分〜）が"
+                "締め切りに収まらないので、この規則は働かせません"
+            )
+            idle_minutes = None
+    settle_sec = SETTLE_SEC
+    if "auto_clear_settle_sec" in settings:
+        try:
+            settle_sec = float(settings.get("auto_clear_settle_sec"))
+            if not settle_sec >= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            settle_sec = SETTLE_SEC
+    if settle_sec >= deadline * 60:
         warnings.append(
-            f"auto_clear_idle_minutes={idle_minutes:g} は控えの締め切り"
-            f"（{CACHE_DEADLINE_MINUTES} 分）以降なので {CACHE_DEADLINE_MINUTES - 1} 分として扱います"
+            f"auto_clear_settle_sec={settle_sec:g} が控えの締め切り（{deadline:g} 分）以上なので、"
+            "大きさの規則は当たりません"
         )
-        idle_minutes = CACHE_DEADLINE_MINUTES - 1
     return {
         "mode": mode if mode in MODES else DEFAULT_MODE,
         "size_tokens": number("auto_clear_size_tokens", DEFAULT_SIZE_TOKENS, int),
@@ -252,6 +377,14 @@ def config_from(settings):
         ),
         # 子が予約を送る先（本アプリの待ち受けのポート）
         "port": number("port", 5002, int),
+        # 読み直しの控え（プロンプトキャッシュ）の寿命と、規則を当てる締め切り（最後の応答からの分）
+        "cache_ttl_minutes": ttl,
+        "cache_deadline_minutes": deadline,
+        "settle_sec": settle_sec,
+        # 依頼の文と引き継ぎの名前（self_clear.text_config）
+        "handoff_file": texts["handoff_file"],
+        "request_text": texts["request_text"],
+        "request_background_text": texts["request_background_text"],
         "warnings": warnings,
     }
 
@@ -271,7 +404,8 @@ def _flatten(content):
 AUTO_RESUME_HEAD = self_clear.AUTO_RESUME_TEXT.split("{path}")[0]
 # 子が自分で区切った後に送る本文（引き継ぎを読んで、続きから進めて）の頭
 RESUME_HEAD = self_clear.RESUME_TEXT.split("{path}")[0]
-# この頭で始まった会話は、最初のターンの終わり（引き継ぎを読み終えた所）を基準にする
+# この頭で始まった会話は、最初のターンの終わり（引き継ぎを読み終えた所）を基準にする。
+# 既定の頭。設定で本文を差し替えたときの頭も足したものは self_clear.resume_heads()
 RESUME_HEADS = (AUTO_RESUME_HEAD, RESUME_HEAD)
 # 最初のターンの間に基準を伸ばせる幅（トークン・最初の応答から）。引き継ぎを読むだけの最初のターンの伸びは
 # 2.05〜2.79万（2026-10-27 実測・自動の区切りの後の162本）。引き継ぎを Read で読んだと分かる会話は、
@@ -321,9 +455,43 @@ def _norm_path(path):
     return str(path or "").strip().replace("\\", "/").lower()
 
 
+def _path_by_template(prompt, template):
+    """本文が template（{path} を1つ含む）で作られていれば、{path} に入っていた文字列。違えば None。"""
+    if "{path}" not in template:
+        return None
+    head, tail = template.split("{path}", 1)
+    text = prompt.lstrip()
+    head = head.lstrip()
+    if not text.startswith(head):
+        return None
+    rest = text[len(head) :]
+    if not tail:
+        return rest.strip() or None
+    # 後ろの文の頭（次の印の前まで）で切る。本文の後ろに何か足されていても拾えるように
+    tail_head = tail.split("{", 1)[0]
+    if not tail_head:
+        return None
+    end = rest.find(tail_head)
+    if end <= 0:
+        return None
+    return rest[:end].strip() or None
+
+
 def handoff_path_of(prompt):
-    """区切りの後の本文に書かれた引き継ぎファイルのパス（比べる形）。書かれていなければ None。"""
-    found = HANDOFF_PATH_RE.search(prompt or "")
+    """区切りの後の本文に書かれた引き継ぎファイルのパス（比べる形）。書かれていなければ None。
+
+    設定で差し替えた本文（self_clear_resume_text 等）は、その文の形から {path} の所を取り出す。
+    既定の本文と、形の分からない文は「…」の中を見る。
+    """
+    prompt = prompt or ""
+    cfg = self_clear.text_config()
+    for template in (cfg["resume_text"], cfg["auto_resume_text"]):
+        if template in (self_clear.RESUME_TEXT, self_clear.AUTO_RESUME_TEXT):
+            continue
+        found = _path_by_template(prompt, template)
+        if found:
+            return _norm_path(found)
+    found = HANDOFF_PATH_RE.search(prompt)
     return _norm_path(found.group(1)) if found else None
 
 
@@ -565,7 +733,9 @@ class BackgroundWork:
                 # 引き継ぎを Read したと分かれば、その直後の応答（読み終えた所）で止める。続けた仕事の伸びを
                 # 基準に入れないため（11-02 22:37 example-checker: 読んだ直後 71,404・ターンの終わり 103,506）
                 state["seen_prompt"] = True
-                state["base_open"] = prompt.lstrip().startswith(RESUME_HEADS)
+                state["base_open"] = prompt.lstrip().startswith(
+                    self_clear.resume_heads()
+                )
                 state["first_context"] = None
                 state["handoff_path"] = (
                     handoff_path_of(prompt) if state["base_open"] else None
@@ -856,6 +1026,8 @@ def decide(
     控え（プロンプトキャッシュ・1時間）が生きている間だけ当てる。控えが切れた会話へ送ると、
     依頼の1往復そのものが大きな文脈の読み直しになり、節約にならない（2026-10-12 実測:
     2日止まった文脈 76万の会話が当たっていた）。控えが切れた会話は、次に仕事が来て止まったときに拾う。
+    58分は既定の寿命（1時間）での締め切りで、寿命は設定 prompt_cache_ttl_minutes で替えられる
+    （config["cache_deadline_minutes"]。寿命5分なら3分。締め切りに収まらない idle の規則は働かせない）。
     最後の応答の時刻が分からない会話には当てない。
     どちらの規則も、人の最後の発言から10分は当てない（人と話している最中に区切らない）。
 
@@ -872,7 +1044,8 @@ def decide(
     if idle is None or not context or not last_response:
         return None
     age_min = max(0.0, now - last_response) / 60.0
-    if age_min >= CACHE_DEADLINE_MINUTES:
+    if age_min >= config.get("cache_deadline_minutes", CACHE_DEADLINE_MINUTES):
+        # 控え（プロンプトキャッシュ）の寿命の締め切り（既定 58 分・寿命 5 分なら 3 分）以降は当てない
         return None
     if base_context and context - base_context < config["min_growth_tokens"]:
         # 区切り直しても縮まない（引き継ぎを読んだだけの会話）
@@ -883,7 +1056,8 @@ def decide(
     human_quiet = last_human is None or (
         now - last_human >= config["human_quiet_minutes"] * 60
     )
-    if context > config["size_tokens"] and idle >= SETTLE_SEC and human_quiet:
+    settle_sec = config.get("settle_sec", SETTLE_SEC)
+    if context > config["size_tokens"] and idle >= settle_sec and human_quiet:
         return (
             "size",
             f"文脈 {context:,} > {config['size_tokens']:,}・最後の応答から {age_min:.1f} 分",
@@ -892,6 +1066,8 @@ def decide(
     waiting_on_background = background or session.get("status") == "shell"
     if (
         not waiting_on_background
+        # 寿命が短く締め切りに収まらないときは働かせない（config_from が None にする）
+        and config["idle_minutes"] is not None
         and context > config["idle_tokens"]
         and age_min >= config["idle_minutes"]
     ):
@@ -1430,7 +1606,12 @@ class AutoClear:
         self_clear.expect_auto(pid, session_id, now + wait_sec)
         target = send_history.target_of(session, managed=True)
         offsets = sm._transcript_sizes(session_id)
-        text = trigger_text(self.config["port"], background=hit.get("background"))
+        text = trigger_text(
+            self.config["port"],
+            background=hit.get("background"),
+            cwd=session.get("cwd"),
+            config=self.config,
+        )
         try:
             result = self.sender(pid, text=text, preamble="", protect_draft=True)
             detail = f"{hit.get('rule_detail')}・{result.get('elapsed_sec')}秒"

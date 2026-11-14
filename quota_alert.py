@@ -231,6 +231,9 @@ class QuotaAlert:
                 continue
             if sm.is_relogin_session(session):
                 continue
+            if not accounts.feature_enabled(session.get("account"), "quota_resume"):
+                # サブスクリプションでない方式（API キー等）には週の枠が無い（鳴らさない）
+                continue
             session_id = session.get("session_id")
             if not session_id:
                 continue

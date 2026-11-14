@@ -11,9 +11,21 @@ import threading
 import time
 import json
 from urllib.parse import urlencode, urlsplit
-from flask import Flask, Response, render_template, abort, redirect, request, jsonify
-from flask_socketio import SocketIO, emit
+from flask import (
+    Flask,
+    Response,
+    render_template,
+    abort,
+    redirect,
+    request,
+    jsonify,
+    send_file,
+)
+from flask_socketio import SocketIO, emit, join_room, leave_room
 import access_guard
+import chat_feed
+import filer
+import notepad
 import accounts
 import project_manager as pm
 import session_manager as sm
@@ -29,6 +41,7 @@ import quota_resume
 import quota_alert
 import liaison
 import transcript_tail
+import session_activity
 import safe_console
 
 # 常駐の管理アプリ配下では PYTHONIOENCODING が無く、標準出力・標準エラーが cp932 になる。
@@ -63,8 +76,25 @@ notification_log = attention.NotificationLog()
 usage = usage_tracker.UsageTracker(
     lambda: [
         (name, os.path.join(home, "projects")) for name, home in sm._account_homes()
-    ]
+    ],
+    # 週の始まり（設定 usage_week_start・数えるたびに読む。既定は日曜 20:00 日本時間）
+    week_rule_loader=lambda: usage_tracker.week_rule(load_settings()),
 )
+# 一覧の各行の最後の入力・応答の時刻（会話記録を末尾から後ろ向きに読み、以後は増えた分だけ。
+# 大きさと更新時刻が同じなら前の結果）
+turn_times = session_activity.TurnTimes()
+# 会話の画面（/chat/<pid>）の購読と読み位置。購読のある pid だけを1秒ごとに差分読みする（chat_feed.py）
+chat_hub = chat_feed.ChatHub(
+    lambda cwd, sid: transcript_path_for(cwd, sid),
+    # 許可待ちのとき、裏で走っている仕事があれば答えのボタンを出さない（評価2周目 H-a）
+    background_for=lambda state: chat_background_count(state),
+)
+# 裏の仕事の番号の種類（答えを止めるのはサブエージェントと裏の Bash だけ・評価3周目 M1）
+chat_task_kinds = chat_feed.TaskKinds()
+# 会話の画面の接続（Socket.IO の sid）。一覧の定期配信の接続数には数えない
+chat_sids = set()
+# 会話の画面の差分読みの間隔（秒）
+CHAT_POLL_INTERVAL_SEC = 1
 # 置き場は使うたびに sm.APP_STATE_DIR から組み立てる（試験が一時の置き場へ向けられるように・2026-11-02）
 lineage = usage_tracker.SessionLineage(
     lambda: os.path.join(sm.APP_STATE_DIR, "session_lineage.json")
@@ -141,6 +171,18 @@ DEFAULT_SETTINGS = {
     "ollama_url": "http://localhost:11434",
     "ollama_model": "qwen3.5:9b",
     "ollama_timeout": 60,
+    # 作業場の名前づけの方式（project_manager.NAMING_BACKENDS）: claude（claude -p・既定）/ ollama / off（日時の名前）。
+    # claude のときのモデルと待ち時間（秒）
+    "naming_backend": "claude",
+    "naming_claude_model": "haiku",
+    "naming_timeout_sec": 60,
+    # 引き継ぎファイルの名前と、無いか空のときの後ろ盾（self_clear.text_config。区切り・移しの文・作成で使う）
+    "handoff_file": "NOW.md",
+    "handoff_fallback": "README.md",
+    # 作業場を作るときに引き継ぎファイルの雛形を置くか
+    "create_handoff_file": True,
+    # 控え（プロンプトキャッシュ）の寿命（分）。自動の区切りの締め切りは寿命の2分前（auto_clear.py）
+    "prompt_cache_ttl_minutes": 60,
     # claude 実行ファイルのパス。空なら PATH から自動で探す。
     "claude_exe": "",
     # 自動の区切り（auto_clear.py）: off / dry_run（当たりを記録するだけ）/ on（送る）
@@ -160,6 +202,16 @@ DEFAULT_SETTINGS = {
     "five_hour_max_pct": 80,
     # 割り当ての無い作業場で起こすアカウント（空なら本家。本家に会話の記録がある作業場は本家のまま・accounts.effective_name）
     "unassigned_account": "",
+    # claude の使い方（方式）: subscription / api_key / bedrock / vertex（claude_env.py。アカウントの定義の provider が優先）。
+    # サブスクリプションでない方式では、ログイン更新・枠切れの続き・使用%・claude.ai のリンク待ちを働かせない
+    "claude_provider": "subscription",
+    # CLAUDE で始まっても子へ残す環境変数の名前（方式の変数 CLAUDE_CODE_USE_BEDROCK 等はいつも残る）
+    "env_passthrough": [],
+    # 新しく起こすときの claude.ai のリンク: inherit（何も付けない＝claude の設定 remoteControlAtStartup に任せる）/
+    # on（--remote-control を付ける。作者の環境以外ではこちら）/ off（付けない）
+    "remote_control": "inherit",
+    # 今週の使用量を数え始める時刻（曜日・時刻・タイムゾーン。サブスクリプションの週の枠が戻る時刻に合わせる）
+    "usage_week_start": dict(usage_tracker.DEFAULT_WEEK_START),
     # 機械から子へ伝言を入れる口（POST /api/machine-send・machine_send.py）。
     # senders: {役名: 合言葉（16文字以上）}（受けるたびに読む）。空なら口は使えない。
     # sources: この口しか使わせない接続元の範囲（CIDR。起動時に読む・変えたら再起動）
@@ -198,7 +250,8 @@ def load_settings():
     settings = dict(DEFAULT_SETTINGS)
     if os.path.exists(SETTINGS_FILE):
         try:
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            # BOM 付きで保存された設定（メモ帳・PowerShell 5.1）も読む（request_self_clear.py と同じ）
+            with open(SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 settings.update(loaded)
@@ -380,6 +433,26 @@ try:
     ALLOWED_HOSTS = parse_allowed_hosts(STARTUP_SETTINGS.get("allowed_hosts"))
     # 機械の口（/api/machine-send）だけを開ける接続元（管理側の役の容器など）
     MACHINE_SOURCES = machine_send.sources_of(STARTUP_SETTINGS)
+    # claude の方式・残す環境変数・claude.ai のリンク・週の始まり（読めない値で動き出さない）
+    _claude_errors = accounts.startup_errors(STARTUP_SETTINGS)
+    _naming_error = pm.naming_backend_error(STARTUP_SETTINGS.get("naming_backend"))
+    if _naming_error:
+        _claude_errors.append(_naming_error)
+    try:
+        usage_tracker.parse_week_start(STARTUP_SETTINGS.get("usage_week_start"))
+    except ValueError as _week_error:
+        _claude_errors.append(str(_week_error))
+    if _claude_errors:
+        raise ValueError("／".join(_claude_errors))
+    # 文脈の上限（表示だけに使う）は起動を止めず、読めない値は使わずに知らせるだけ
+    _window_error = session_activity.setting_error(
+        STARTUP_SETTINGS.get("context_window_tokens")
+    )
+    if _window_error:
+        print(
+            f"[Settings] {_window_error}（この値は使わずに上限を推定します）",
+            flush=True,
+        )
 except (access_guard.AccessConfigError, ValueError) as e:
     raise SystemExit(f"設定ファイル {SETTINGS_FILE} を直してから起動してください: {e}")
 # URL で渡した合言葉（?token=）をアクセスログに残さない
@@ -1005,6 +1078,9 @@ def index():
         "index.html",
         projects=projects,
         launch_choices=sm.launch_option_choices(),
+        # 引き継ぎファイルの名前（設定 handoff_file・handoff_fallback。画面の案内の文に使う）
+        handoff_file=handoff_names()[0],
+        handoff_phrase=handoff_phrase("無ければ"),
     )
 
 
@@ -1354,6 +1430,9 @@ def _send_checked(pid, payload):
             # 台帳に無い相手へは、相手を明示して確かめたときだけ送る（真偽値の true だけ受け付ける）
             allow_unmanaged=payload.get("allow_unmanaged") is True,
             discard_draft=payload.get("discard_draft") is True,
+            # 受け箱で渡すときだけ改行を保つ（会話の画面。打鍵では1行にして newlines_collapsed）。
+            # 指定したときだけ渡す（今までの呼び手の形を変えない）
+            **({"keep_newlines": True} if payload.get("keep_newlines") is True else {}),
         )
     except sm.SessionNotManagedError as e:
         # 標準出力はパイプでバッファされ、ログに後からまとめて出る（2026-10-02 実測）。
@@ -1729,6 +1808,611 @@ def api_session_tail(pid):
     )
 
 
+# --- 会話の画面（/chat/<pid>・chat_feed.py・2026-11-15） ------------------------
+
+
+def _chat_session(pid):
+    """会話の画面の相手（稼働中・ログイン用でない）。無ければ None。"""
+    session = sm.find_session_by_pid(pid)
+    if not session or sm.is_relogin_session(session):
+        return None
+    return session
+
+
+def _not_found(pid):
+    return (
+        jsonify(
+            {
+                "ok": False,
+                "error": f"稼働中のセッションが見つかりません: pid={pid}",
+                "code": "not_found",
+            }
+        ),
+        404,
+    )
+
+
+def _inbox_ready(session_id):
+    """その会話に受け箱（mod web-app-inbox）が使えるか（改行を保てるか）。読めなければ False。"""
+    try:
+        return bool(
+            session_id and sm.inbox_enabled() and sm._inbox_alive_at(session_id)
+        )
+    except Exception:
+        return False
+
+
+@app.route("/chat/<int:pid>")
+def chat_page(pid):
+    """会話の画面（会話記録を読んで出し、入力は今の送信口で送る）。"""
+    return render_template(
+        "chat.html",
+        pid=pid,
+        handoff_file=handoff_names()[0],
+    )
+
+
+@app.route("/api/sessions/<int:pid>/chat")
+def api_session_chat(pid):
+    """会話の画面の1頁（会話記録を読むだけ）。
+
+    クエリ: limit（既定 60・上限 300）・before（この位置より前を読む＝「もっと前を読む」）。
+    応答: 200 ``{"ok", "pid", "name", "cwd", "session_id", "status", "waiting_for", "managed",
+    "inbox", "items", "start", "end", "has_more", "permission"}``（end を chat_subscribe の offset に渡す）/
+    400 limit・before が数でない / 404 稼働中でない
+    """
+    session = _chat_session(pid)
+    if not session:
+        return _not_found(pid)
+    try:
+        limit = int(request.args.get("limit") or chat_feed.DEFAULT_PAGE)
+        before = request.args.get("before")
+        before = None if before in (None, "") else max(0, int(before))
+    except ValueError:
+        return (
+            jsonify({"ok": False, "error": "limit・before は数で指定してください"}),
+            400,
+        )
+    path = transcript_path_for(session.get("cwd"), session.get("session_id"))
+    page = {"items": [], "start": 0, "end": 0, "has_more": False}
+    try:
+        if path:
+            page = chat_feed.read_page(path, before, limit)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": f"会話記録を読めませんでした: {e.strerror or type(e).__name__}",
+                }
+            ),
+            500,
+        )
+    state = {
+        "status": session.get("status"),
+        "waitingFor": session.get("waiting_for"),
+    }
+    background = (
+        chat_background_count(session)
+        if before is None and session.get("status") == "waiting"
+        else 0
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "pid": session.get("pid"),
+            "name": session.get("name") or "",
+            "cwd": session.get("cwd") or "",
+            "project_key": project_key_for_path(session.get("cwd")),
+            "session_id": session.get("session_id"),
+            "status": session.get("status") or "",
+            "waiting_for": session.get("waiting_for") or "",
+            "managed": bool(session.get("launched_by_app")),
+            "url": session.get("url"),
+            "inbox": _inbox_ready(session.get("session_id")),
+            "items": page["items"],
+            "start": page["start"],
+            "end": page["end"],
+            "has_more": page["has_more"],
+            "permission": (
+                chat_feed.permission_view(state, path, background)
+                if before is None
+                else None
+            ),
+        }
+    )
+
+
+def chat_background_count(row):
+    """答えを止める裏の仕事の数: いまの会話で走っているサブエージェント（agentId）と裏の Bash（backgroundTaskId）だけ。
+
+    走っているかは自動の区切りの見立て（BackgroundWork.scan のいまの会話記録の running。/clear の前から運んだ分は数えない）、
+    種類は会話記録の toolUseResult（chat_feed.TaskKinds）で決める。ScheduleWakeup・Cron・Monitor は確認を出さないので数えない
+    （評価3周目 M1）。row は一覧の行（pid・session_id・cwd・started_at）か状態ファイルの中身（pid・sessionId・cwd・startedAt）。
+    数えられなければ 1（＝答えない側に倒す。確認がサブエージェントのものかもしれないため）。
+    """
+    session_id = row.get("session_id") or row.get("sessionId")
+    path = transcript_path_for(row.get("cwd"), session_id)
+    if not path:
+        return 0
+    try:
+        started = auto_clear._process_started(
+            {"started_at": row.get("started_at") or row.get("startedAt")}
+        )
+        running = auto.background.scan(path, time.time(), started)["running"]
+        kinds = chat_task_kinds.kinds(path)
+        if kinds is None:
+            return 1
+        return sum(1 for task in running if kinds.get(str(task)) in ("agent", "bash"))
+    except Exception as e:
+        safe_console.say(f"Error counting background work: {e}", flush=True)
+        return 1
+
+
+@app.route("/api/sessions/<int:pid>/chat/side")
+def api_session_chat_side(pid):
+    """会話の画面の右の欄: 文脈の%（一覧と同じ）・アカウントの枠・走っている裏の仕事・受け箱の有無。"""
+    session = _chat_session(pid)
+    if not session:
+        return _not_found(pid)
+    session["project_key"] = project_key_for_path(session.get("cwd"))
+    settings = load_settings()
+    path = transcript_path_for(session.get("cwd"), session.get("session_id"))
+    try:
+        session["usage"] = usage_tracker.describe(
+            session, usage, lineage, path, settings
+        )
+    except Exception as e:
+        print(f"Error describing usage for chat: {e}", flush=True)
+        session["usage"] = None
+    annotate_activity([session], settings)
+    account = None
+    try:
+        for definition in accounts.definitions():
+            if definition["name"] == session.get("account"):
+                account = account_brief(definition, [session])
+                break
+    except Exception as e:
+        print(f"Error reading account for chat: {e}", flush=True)
+    background = []
+    try:
+        _, scanned = auto._scan(session, time.time())
+        background = chat_feed.background_labels(path, scanned.get("running") or [])
+    except Exception as e:
+        print(f"Error reading background work for chat: {e}", flush=True)
+    return jsonify(
+        {
+            "ok": True,
+            "pid": session.get("pid"),
+            "status": session.get("status") or "",
+            "usage": session.get("usage"),
+            "last_user_at": session.get("last_user_at"),
+            "last_assistant_at": session.get("last_assistant_at"),
+            "account": account,
+            "background": background,
+            "inbox": _inbox_ready(session.get("session_id")),
+            "managed": bool(session.get("launched_by_app")),
+        }
+    )
+
+
+# --- ファイラーとメモ帳（/files/<pid>・filer.py・notepad.py・2026-11-15） ------------
+
+
+def _filer_roots(session, settings=None):
+    """そのセッションで開ける根: 作業フォルダ（kind cwd）と、設定 filer_extra_roots の在るフォルダ（kind extra）。
+
+    根は番号でなく変わらない id（filer.root_id＝正規化したパスの sha1 の先頭）で指す。設定の並びが変わっても、
+    作業フォルダが分からないセッションでも、別の根を指し違えない。作業フォルダが分からなければ cwd の根は無く、
+    追加の根は自分の名前のまま（「作業フォルダ」には繰り上げない）。
+    filer_extra_roots は絶対パスの並び（既定は空）。在らない・絶対でない・文字列でない・重なるものは黙って外す。
+    """
+    settings = settings if settings is not None else load_settings()
+    roots = []
+    seen = set()
+
+    def add(path, label, kind):
+        rid = filer.root_id(path)
+        if rid in seen:
+            return
+        seen.add(rid)
+        roots.append({"id": rid, "label": label, "path": path, "kind": kind})
+
+    cwd = session.get("cwd")
+    if cwd:
+        add(os.path.abspath(cwd), "作業フォルダ", "cwd")
+    extra = settings.get("filer_extra_roots")
+    if isinstance(extra, list):
+        for value in extra:
+            if not isinstance(value, str) or not value.strip():
+                continue
+            path = os.path.expandvars(os.path.expanduser(value.strip()))
+            if os.path.isabs(path) and os.path.isdir(path):
+                path = os.path.abspath(path)
+                add(path, os.path.basename(os.path.normpath(path)) or path, "extra")
+    return roots
+
+
+def _filer_root(session, value):
+    """要求の root（id）を根のパスにする。省けば作業フォルダ（無ければ最初の追加の根）。誤りは filer.FilerError。"""
+    roots = _filer_roots(session)
+    if value in (None, ""):
+        if not roots:
+            raise filer.FilerError(
+                "このセッションの作業フォルダが分からず、ほかに開ける根もありません",
+                "no_root",
+                404,
+            )
+        return roots[0]["path"]
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{12}", value):
+        raise filer.FilerError(
+            "root は根の id（12桁の16進）で指定してください", "bad_root"
+        )
+    for root in roots:
+        if root["id"] == value:
+            return root["path"]
+    raise filer.FilerError(
+        "その根はもうありません（セッションの作業フォルダか設定 filer_extra_roots が変わりました）。最上位から開き直してください",
+        "bad_root",
+        404,
+    )
+
+
+def _filer_backup_root():
+    """前の版の控えの置き場（アプリの保存場所の下・使うたびに組み立てる＝試験が一時の置き場へ向けられる）。"""
+    return os.path.join(sm.APP_STATE_DIR, "file_backups")
+
+
+def _filer_call(pid, func):
+    """相手を引いて func(session) を呼び、断りを JSON にする。"""
+    session = _chat_session(pid)
+    if not session:
+        return _not_found(pid)
+    try:
+        status, body = func(session)
+        response = jsonify(body)
+        status_code = status
+    except filer.FilerError as e:
+        response, status_code = jsonify(e.body()), e.status
+    except notepad.NoteError as e:
+        response, status_code = jsonify(e.body()), e.status
+    except Exception as e:
+        # 詳細（パス・例外の文）はログにだけ出し、画面には一般の文を返す
+        safe_console.say(
+            f"Error in filer pid={pid} path={request.path}: {type(e).__name__}: {e}",
+            flush=True,
+        )
+        response = jsonify(
+            {
+                "ok": False,
+                "error": "思わぬ失敗で処理できませんでした（詳しくはサーバーのログ）。もう一度試すか、読み直してください",
+                "code": "error",
+            }
+        )
+        status_code = 500
+    # ファイルの中身・メモをブラウザやプロキシに残さない
+    response.headers["Cache-Control"] = "no-store"
+    return response, status_code
+
+
+def _json_payload():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise filer.FilerError("ボディは JSON のオブジェクトにしてください", "bad_body")
+    return payload
+
+
+@app.route("/files/<int:pid>")
+def files_page(pid):
+    """ファイラーとメモ帳の画面（会話の画面・一覧の各行から開く）。"""
+    return render_template("files.html", pid=pid)
+
+
+@app.route("/api/sessions/<int:pid>/files")
+def api_files_list(pid):
+    """フォルダの中身。クエリ: root（根の id・省けば作業フォルダ）・path（根からの相対・既定は根）。"""
+
+    def run(session):
+        root = _filer_root(session, request.args.get("root"))
+        listing = filer.list_dir(root, request.args.get("path") or "")
+        return 200, dict(
+            listing,
+            ok=True,
+            root=filer.root_id(root),
+            pid=session.get("pid"),
+            name=session.get("name") or "",
+            cwd=session.get("cwd") or "",
+            project_key=project_key_for_path(session.get("cwd")),
+            roots=_filer_roots(session),
+            limit=filer.LIST_LIMIT,
+            managed=bool(session.get("launched_by_app")),
+            status=session.get("status") or "",
+        )
+
+    return _filer_call(pid, run)
+
+
+@app.route("/api/sessions/<int:pid>/files/read")
+def api_files_read(pid):
+    """ファイルを開く（文字・画像・開けない理由）。クエリ: root・path。"""
+
+    def run(session):
+        root = _filer_root(session, request.args.get("root"))
+        return 200, filer.read_file(root, request.args.get("path") or "")
+
+    return _filer_call(pid, run)
+
+
+@app.route("/api/sessions/<int:pid>/files/raw")
+def api_files_raw(pid):
+    """画像の中身（png・jpg・gif・webp だけ。svg は文字として read で返す）。断りの応答も残さない（no-store）。"""
+    session = _chat_session(pid)
+    if not session:
+        refused, status = _not_found(pid)
+        refused.headers["Cache-Control"] = "no-store"
+        return refused, status
+    try:
+        root = _filer_root(session, request.args.get("root"))
+        path, mime = filer.image_path(root, request.args.get("path") or "")
+    except filer.FilerError as e:
+        refused = jsonify(e.body())
+        refused.headers["Cache-Control"] = "no-store"
+        return refused, e.status
+    except Exception as e:
+        safe_console.say(f"Error in filer raw pid={pid}: {e}", flush=True)
+        refused = jsonify(
+            {
+                "ok": False,
+                "error": "思わぬ失敗で画像を出せませんでした（詳しくはサーバーのログ）",
+                "code": "error",
+            }
+        )
+        refused.headers["Cache-Control"] = "no-store"
+        return refused, 500
+    response = send_file(path, mimetype=mime, max_age=0)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    # 中身を文書として開かれても何も動かさない（画像だけなので害は無いが念のため）
+    response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/sessions/<int:pid>/files/save", methods=["POST"])
+def api_files_save(pid):
+    """文字のファイルを保存する。ボディ: ``{"root", "path", "text", "sha256"}``（sha256 は開いたときの値）。
+
+    今の中身の sha256 が違えば 409 conflict（上書きしない）。前の版は控えへ写してから置き換える。
+    文字コード・改行は今のファイルと同じ（UTF-8 の BOM・cp932・CRLF を保つ）。
+    """
+
+    def run(session):
+        payload = _json_payload()
+        root = _filer_root(session, payload.get("root"))
+        result = filer.save_file(
+            root,
+            payload.get("path") or "",
+            payload.get("text"),
+            payload.get("sha256"),
+            _filer_backup_root(),
+        )
+        safe_console.say(
+            f"[Filer] saved pid={pid} path={result.get('path')} "
+            f"unchanged={result.get('unchanged')}",
+            flush=True,
+        )
+        return 200, result
+
+    return _filer_call(pid, run)
+
+
+@app.route("/api/sessions/<int:pid>/files/create", methods=["POST"])
+def api_files_create(pid):
+    """ファイルかフォルダを新しく作る（既にあれば 409 exists）。
+
+    ボディ: ``{"root", "path", "kind": "file"|"dir", "text": "", "encoding": "utf-8"|"utf-8-sig"|"cp932", "newline": "crlf"|"lf"}``
+    （encoding・newline を省けば名前の既定。自分の版を別名で保存するときは開いたときの値を渡す）
+    """
+
+    def run(session):
+        payload = _json_payload()
+        root = _filer_root(session, payload.get("root"))
+        result = filer.create(
+            root,
+            payload.get("path") or "",
+            payload.get("kind"),
+            text=payload.get("text") or "",
+            encoding=payload.get("encoding"),
+            newline=payload.get("newline"),
+        )
+        safe_console.say(
+            f"[Filer] created pid={pid} path={result.get('path')} kind={payload.get('kind')}",
+            flush=True,
+        )
+        return 200, result
+
+    return _filer_call(pid, run)
+
+
+def _note_key_of(session):
+    return notepad.note_key(
+        project_key_for_path(session.get("cwd")), session.get("cwd")
+    )
+
+
+@app.route("/api/sessions/<int:pid>/notes", methods=["GET", "POST"])
+def api_session_notes(pid):
+    """作業場ごとのメモ。GET で読む、POST ``{"text", "sha256"}`` で保存（読んだ後に変わっていれば 409 conflict）。"""
+
+    def run(session):
+        key = _note_key_of(session)
+        if request.method == "GET":
+            return 200, dict(
+                notepad.load(sm.APP_STATE_DIR, key),
+                ok=True,
+                name=session.get("name") or "",
+                managed=bool(session.get("launched_by_app")),
+                status=session.get("status") or "",
+            )
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            raise notepad.NoteError(
+                "ボディは JSON のオブジェクトにしてください", "bad_body"
+            )
+        result = notepad.save(
+            sm.APP_STATE_DIR, key, payload.get("text"), payload.get("sha256")
+        )
+        return 200, dict(result, ok=True)
+
+    return _filer_call(pid, run)
+
+
+@app.route("/api/sessions/<int:pid>/answer", methods=["POST"])
+def api_answer_session(pid):
+    """許可の確認に「はい（1）」か「いいえ（Esc）」で答える（会話の画面のボタン）。
+
+    ボディ: ``{"answer": "yes" | "no" | "check", "tool_use_ids": ["<画面で見た未解決の道具の id>", …],
+    "allow_unmanaged": false}``（古い形の ``"tool_use_id": "<id>"`` 1つも受ける）。
+    打つ直前に、状態ファイルが許可待ち（waiting・permission prompt / sandbox request）であることと、
+    会話記録の結果の来ていない tool_use の並びが画面で見た並び（tool_use_ids）とちょうど同じことを確かめ、
+    送り手が確認の箱の中に目印が当たる道具がちょうど1つのときだけ答える（答えた id は result.matched）。
+    answer が "check" なら何も打たずに、送り手が読んだ箱・当たった id・「1.」の文を result.check で返す
+    （本物の許可待ちで判定を確かめるため。画面の行は伏せる・送った履歴には残さない）。
+    応答: 200 ``{"ok": true, "result": {pid, answer, matched, confirmed, status_after, elapsed_sec}}`` /
+    400 ボディの不備 / 403 台帳に無い相手 / 404 稼働中でない /
+    409 mismatch（reason: not_waiting＝もう許可待ちでない・other_tool＝未解決の並びが変わった・
+    not_answerable＝サブエージェント・計画の承認・質問・裏の仕事・mismatch＝確認の箱に目印が当たらない・2つ以上当たる・
+    not_plain_yes＝「1.」が素の Yes でない。どれも打っていない）・busy・no_dialog（画面に確認が見えない）
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
+    answer = payload.get("answer")
+    # 画面が見ていた未解決の道具の並び（並べて呼んだときは2つ以上）。古い形の tool_use_id 1つも受ける
+    ids = payload.get("tool_use_ids")
+    if ids is None and isinstance(payload.get("tool_use_id"), str):
+        ids = [payload["tool_use_id"]]
+    ids_ok = (
+        isinstance(ids, list)
+        and bool(ids)
+        and all(isinstance(i, str) and i for i in ids)
+    )
+    if answer not in ("yes", "no", "check") or (answer != "check" and not ids_ok):
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "answer（yes か no）と tool_use_ids（画面で見た道具の id の並び）を指定してください",
+                    "code": "failed",
+                }
+            ),
+            400,
+        )
+    session = _chat_session(pid)
+    if not session:
+        return _not_found(pid)
+    target = send_history.target_of(session)
+    seen = set(ids) if ids_ok else set()
+
+    def verify(state):
+        path = transcript_path_for(state.get("cwd"), state.get("sessionId"))
+        # 目印は伏せる前の値から作る（with_expect。画面・応答・履歴には出さない）
+        pending = (
+            chat_feed.pending_tool_uses(path, with_expect=True, cwd=state.get("cwd"))
+            if path
+            else []
+        )
+        if answer == "check":
+            # 確かめ（何も打たない）: 待ちの種類・並びは問わず、今の未解決の道具の目印で画面を読む
+            return [chat_feed.expect_of(p) for p in pending]
+        if state.get("status") != "waiting" or (state.get("waitingFor") or "") not in (
+            chat_feed.PERMISSION_WAITING
+        ):
+            raise sm.SessionAnswerMismatch(
+                "いまは許可の確認を待っていません（もう答えが出たか、別の待ちです）。何も打っていません",
+                "not_waiting",
+            )
+        # 画面が見ていた並びと、今の未解決の並びがちょうど同じこと（増えた・減った・入れ替わったら答えない）
+        if not pending or {p["tool_use_id"] for p in pending} != seen:
+            raise sm.SessionAnswerMismatch(
+                "画面で見たものと別の道具の確認になっています。何も打っていません（画面を読み直してください）",
+                "other_tool",
+            )
+        # 裏で走っている仕事（サブエージェント・裏の Bash）があれば、その確認かもしれないので答えない（評価2周目 H-a）
+        blocked = chat_feed.answer_block(pending, chat_background_count(state))
+        if blocked:
+            raise sm.SessionAnswerMismatch(
+                f"{blocked}。何も打っていません（PC か claude.ai の画面で答えてください）",
+                "not_answerable",
+            )
+        # 送り手が確認の箱と照らす目印（候補すべて。当たるものがちょうど1つのときだけ答える・評価3周目 M2）
+        return [chat_feed.expect_of(p) for p in pending]
+
+    status, body = 200, None
+    try:
+        result = sm.answer_prompt(
+            pid, answer, verify, allow_unmanaged=payload.get("allow_unmanaged") is True
+        )
+        if answer == "check" and isinstance(result.get("check"), dict):
+            # 画面の行には秘密が映りうるので伏せる
+            check = dict(result["check"])
+            for key in ("box", "screen_tail"):
+                if isinstance(check.get(key), list):
+                    check[key] = [send_history.mask_secrets(x) for x in check[key]]
+            result = dict(result, check=check)
+        body = {"ok": True, "result": result}
+    except sm.SessionNotManagedError as e:
+        status, body = 403, {"ok": False, "error": str(e), "code": "not_managed"}
+    except sm.SessionAnswerMismatch as e:
+        # 送り手の断りの文には画面の末尾が入りうるので伏せる（評価2周目 L-f）
+        status, body = 409, {
+            "ok": False,
+            "error": send_history.mask_secrets(str(e)),
+            "code": "mismatch",
+            "reason": e.reason,
+        }
+    except sm.SessionBusyError as e:
+        status, body = 409, {"ok": False, "error": str(e), "code": "busy"}
+    except sm.SessionError as e:
+        code = getattr(e, "code", None)
+        status = 409 if code == "no_dialog" else 400
+        body = {
+            "ok": False,
+            "error": send_history.mask_secrets(str(e)),
+            "code": code or "failed",
+        }
+    except Exception as e:
+        safe_console.say(f"Error answering pid={pid}: {e}", flush=True)
+        status, body = 500, {
+            "ok": False,
+            "error": f"答えられませんでした: {e}",
+            "code": "error",
+        }
+    safe_console.say(
+        f"[Session] Answer pid={pid} answer={answer} tool_use_ids={sorted(seen)} "
+        f"status={status} code={body.get('code')}"
+        f" matched={(body.get('result') or {}).get('matched')}",
+        flush=True,
+    )
+    if answer != "check":
+        # 確かめ（check）は何も打たないので送った履歴に残さない
+        send_history.record(
+            "answer",
+            ok=bool(body.get("ok")),
+            target=target,
+            text="はい" if answer == "yes" else "いいえ（Esc）",
+            source=_request_source(),
+            error=None if body.get("ok") else body.get("error"),
+            code=None if body.get("ok") else body.get("code"),
+            detail={
+                "tool_use_ids": sorted(seen),
+                "matched": (body.get("result") or {}).get("matched"),
+            },
+        )
+    return jsonify(body), status
+
+
 @app.route("/api/quota-resume")
 def api_quota_resume_status():
     """枠が戻った子への続きの依頼の状態（設定・見た枠切れ・直近の結果）と、管理役への知らせの溜まり・週の枠の ntfy の知らせ。"""
@@ -1855,6 +2539,434 @@ def api_relaunch_session(pid):
     return jsonify({"ok": True, "result": result, "session": registered})
 
 
+# --- 一覧からの設定の変更（同じ会話のまま、設定を変えて起こし直す） ---------------
+
+# 変えられる項目。起動オプション（LAUNCH_OPTION_KEYS と同じ並び・あちらはこのファイルの後ろで決める）に、
+# Chrome の道具とアカウントを足したもの
+RECONFIGURE_KEYS = (
+    "model",
+    "permission_mode",
+    "effort",
+    "win_session",
+    "elevation",
+    "chrome",
+    "account",
+)
+
+# 同じ子を二度押しで2回止めて起こさないための鍵（アカウントの移しは _move_lock が守る）
+_reconfigure_lock = threading.Lock()
+
+
+def current_launch_config(session):
+    """動いているセッションの今の設定（起こし直しで、変えない項目はこれを引き継ぐ）。
+
+    モデル・モード・思考の深さ・Chrome はコマンドラインから読む（会話の中の /model で変えた値は読めない）。
+    起動先と権限は既定（""）ではなく、いま実際に動いている値にする（変えなければ同じ所・同じ権限で起きる）。
+    起動先は 0 以外を "1"（デスクトップ）に読み替える（選べるのは 0 と 1 だけで、タスクで起こすときも
+    0 以外はログオン中のデスクトップへ行く。サインインし直し・RDP で番号が 2 以上になっても変えられるように）。
+    """
+    options = sm.launch_options_of(session.get("pid"))
+    win = session.get("win_session")
+    elevated = session.get("elevated")
+    if win is None or str(win) == "":
+        win_value = ""
+    else:
+        win_value = "0" if str(win) == "0" else "1"
+    return {
+        "model": options.get("model", ""),
+        "permission_mode": options.get("permission_mode", ""),
+        "effort": options.get("effort", ""),
+        "chrome": options.get("chrome"),
+        "win_session": win_value,
+        "elevation": "" if elevated is None else ("admin" if elevated else "standard"),
+        "account": session.get("account") or "",
+    }
+
+
+def reconfigure_blockers(session):
+    """設定を変えて起こし直せない理由。``[{code, text, forceable}]``（空なら起こし直せる）。
+
+    forceable は「作業中でも止める」（force）で押し切れるもの。起こし直しはプロセスを止めるので、
+    作業中のターン・許可待ちの問い・裏の仕事（サブエージェント・バックグラウンドのコマンド）は切れる。
+    確かめそのものに失敗したときは「無い」とみなさず、理由として足す（黙って止めないため）。
+    """
+    blockers = []
+
+    def add(code, text, forceable=False):
+        blockers.append({"code": code, "text": text, "forceable": forceable})
+
+    if not session.get("launched_by_app"):
+        add(
+            "unmanaged",
+            "このアプリが起こしたセッションではありません（管理外は設定を変えられません）",
+        )
+    if not session.get("project_key"):
+        add("no_project", "作業場がプロジェクトの一覧にありません")
+    if not session.get("session_id"):
+        add("no_session_id", "会話の番号を読めません")
+    # 割り当てと違うアカウントで動いている行は、起こし直し（アカウントを変えない resume も、
+    # 割り当てから写し出す移しも）が今の置き場の記録を使えない。変えない resume は記録の無い置き場で起き、
+    # 移しは割り当て側の古い写しから続きを起こしうる（巻き戻る）ので、どちらも止める前に断る
+    try:
+        expected = accounts.effective_name(session.get("cwd"), accounts.state())
+    except Exception as e:
+        print(f"Error resolving account for reconfigure: {e}", flush=True)
+        add(
+            "account_unknown",
+            "この作業場の割り当てを確かめられませんでした（設定の accounts を確かめてください）",
+        )
+        expected = None
+    running = session.get("account") or ""
+    if expected and running and expected != running:
+        add(
+            "account_mismatch",
+            f"割り当て（{expected}）と違うアカウント（{running}）で動いているため、同じ会話の続きを起こせません。"
+            "開始し直すと割り当てのアカウントの置き場にある会話（古い写しのことがある）から続くので、"
+            "新しい会話で開始するか、割り当てが正しいかを管理役に確かめてください",
+        )
+    pid = str(session.get("pid"))
+    try:
+        reserved = {str(r["pid"]) for r in self_clear.status()["pending"]}
+        reserved |= {str(e["pid"]) for e in self_clear.auto_expectations()}
+    except Exception as e:
+        print(f"Error reading clear reservations: {e}", flush=True)
+        add(
+            "reserved_unknown",
+            "区切りの予約を確かめられませんでした。少しおいて開き直してください",
+        )
+        reserved = set()
+    if pid in reserved:
+        add(
+            "reserved",
+            "区切り（/clear）の予約・依頼が待っています。区切りが済んでから変えてください",
+        )
+    if session.get("status") == "busy":
+        add("busy", "作業中です", forceable=True)
+    if session.get("attention"):
+        add("attention", "人の答えを待っています（許可・質問）", forceable=True)
+    try:
+        background = auto.assess(session).get("background") or 0
+    except Exception as e:
+        print(f"Error assessing background work: {e}", flush=True)
+        add(
+            "background_unknown",
+            "裏の仕事があるかを確かめられませんでした（起こし直すと切れます）",
+            forceable=True,
+        )
+        background = 0
+    if background:
+        add(
+            "background",
+            f"裏の仕事が走っています（{background}件・起こし直すと切れます）",
+            forceable=True,
+        )
+    elif session.get("status") == "shell":
+        # shell は裏の仕事を持った入力待ち（会話記録の読み取りが取りこぼしていても持っている・auto_clear と同じ見方）
+        add(
+            "background",
+            "裏の仕事（バックグラウンドのコマンド）を持っています（起こし直すと切れます）",
+            forceable=True,
+        )
+    return blockers
+
+
+def _find_live_session(pid):
+    """一覧（許可待ちの印つき）から pid の行を探す。作業場のキーも付ける。無ければ None。"""
+    session = next(
+        (s for s in annotated_sessions() if str(s.get("pid")) == str(pid)), None
+    )
+    if session is not None:
+        session["project_key"] = project_key_for_path(session.get("cwd"))
+    return session
+
+
+def session_config_request(pid):
+    """一覧の「設定」の画面に出す中身。(状態コード, 応答)"""
+    session = _find_live_session(pid)
+    if not session:
+        return 404, {
+            "ok": False,
+            "error": f"稼働中のセッションが見つかりません: pid={pid}",
+        }
+    # アカウントの選択肢（使えるか・取り込み待ち）は GET /api/accounts で読む
+    return 200, {
+        "ok": True,
+        "pid": session.get("pid"),
+        "name": session.get("name") or "",
+        "project_key": session.get("project_key"),
+        "session_id": session.get("session_id"),
+        "status": session.get("status"),
+        # 画面の「いま」の表示用（current の起動先は 0 以外を "1" に読み替えた値）
+        "win_session_actual": session.get("win_session"),
+        "current": current_launch_config(session),
+        "blockers": reconfigure_blockers(session),
+    }
+
+
+def reconfigure_request(pid, message, source="api"):
+    """動いているセッションの設定を変える: 止めて、同じ会話を新しい設定で --resume で起こす。
+
+    ボディ: ``{"model", "permission_mode", "effort", "win_session", "elevation", "account",
+    "chrome": true｜false｜null, "prompt"（起こし直しの最初の一言・省略可）, "force": false}``。
+    書かなかった項目は今のまま、空文字は「既定」（引数を付けない）、chrome の null は claude の設定に従う。
+    アカウントが変わるときは、会話を持ち越すアカウントの移し（carry_session）で起こす。
+
+    応答: 200 ``{"ok": true, "old_pid", "pid", "session", "session_id", "changed", "previous_config",
+    "applied", "warning"}`` /
+    400 指定の不備・変わる項目が無い / 404 稼働中でない /
+    409 起こし直せない（``blockers``・force で押し切れるものは ``code: "needs_force"``）・入力欄に書きかけ・
+    割り当てと違うアカウントで動いている・ほかの変更が進行中 /
+    502 止められなかった・止めたが起こせなかった
+    """
+    if not isinstance(message, dict):
+        return 400, {"ok": False, "error": "ボディは JSON のオブジェクトにしてください"}
+    for key in LAUNCH_OPTION_KEYS + ("account", "prompt"):
+        if message.get(key) is not None and not isinstance(message.get(key), str):
+            return 400, {"ok": False, "error": f"{key} は文字列で指定してください"}
+    for key in ("chrome", "force"):
+        if message.get(key) is not None and not isinstance(message.get(key), bool):
+            return 400, {
+                "ok": False,
+                "error": f"{key} は true か false で指定してください",
+            }
+    if machine_send.forged((message.get("prompt") or "").strip()):
+        return 400, {
+            "ok": False,
+            "error": machine_send.FORGED_ERROR,
+            "code": "forged_heading",
+        }
+    # アカウントを変える道も変えない道も同じ鍵の中で、行を読むところからやり直す
+    # （別の端末・API からほぼ同時に届いた2つが、同じ会話を2つのアカウントで起こさないように）
+    if not _reconfigure_lock.acquire(blocking=False):
+        return 409, {
+            "ok": False,
+            "code": "in_progress",
+            "error": "ほかの設定の変更が進行中です。終わってから送り直してください",
+        }
+    try:
+        return _reconfigure_locked(pid, message, source)
+    finally:
+        _reconfigure_lock.release()
+
+
+def _reconfigure_locked(pid, message, source):
+    """reconfigure_request の本体（_reconfigure_lock の中で呼ぶ）。"""
+    prompt = (message.get("prompt") or "").strip()
+    force = bool(message.get("force"))
+    session = _find_live_session(pid)
+    if not session:
+        return 404, {
+            "ok": False,
+            "error": f"稼働中のセッションが見つかりません: pid={pid}",
+        }
+    current = current_launch_config(session)
+    wanted = dict(current)
+    for key in RECONFIGURE_KEYS:
+        if key not in message:
+            continue
+        if key == "chrome":
+            wanted[key] = message.get(key)
+        elif message.get(key) is not None:
+            wanted[key] = message.get(key).strip()
+    changed = [key for key in RECONFIGURE_KEYS if wanted[key] != current[key]]
+    if not changed:
+        return 400, {
+            "ok": False,
+            "code": "no_change",
+            "error": "変わる項目がありません（今の設定のままです）",
+        }
+    if "account" in changed and not wanted["account"]:
+        return 400, {
+            "ok": False,
+            "error": "アカウントを空にはできません（移す先を選んでください）",
+        }
+
+    blockers = reconfigure_blockers(session)
+    hard = [b for b in blockers if not b["forceable"]]
+    soft = [b for b in blockers if b["forceable"]]
+    if hard or (soft and not force):
+        return 409, {
+            "ok": False,
+            "code": "blocked" if hard else "needs_force",
+            "error": "設定を変えられません: "
+            + "・".join(b["text"] for b in hard or soft)
+            + (
+                ""
+                if hard
+                else "。止めてよければ「作業中でも止めて変える」で送り直してください"
+            ),
+            "blockers": blockers,
+        }
+
+    # 止める前に、値が選択肢にあるか・起こし直しが通るかを確かめる（止めてから起こせない、を避ける）
+    for key, choices, label in (
+        ("win_session", sm.WIN_SESSION_CHOICES, "起動先"),
+        ("elevation", sm.ELEVATION_CHOICES, "権限"),
+    ):
+        if wanted[key] not in {v for v, _ in choices}:
+            return 400, {
+                "ok": False,
+                "error": f"{label}の指定が不正です: {wanted[key]}",
+            }
+    claude_exe = load_settings().get("claude_exe")
+    try:
+        auto_clear._relaunch_precheck(session, wanted, claude_exe)
+    except (sm.SessionError, accounts.AccountError) as e:
+        return 400, {
+            "ok": False,
+            "error": f"設定を変えられません（何も止めていません）: {e}",
+        }
+    try:
+        sm.check_input_area(session["pid"])
+    except sm.SessionDraftError as e:
+        return 409, {
+            "ok": False,
+            "code": "draft_present",
+            "error": "入力欄に書きかけがあります（止めると消えます）。書きかけを送るか消してから変えてください"
+            f"（{self_clear._safe_detail(e)}）",
+        }
+    except sm.SessionError as e:
+        # 作業中は入力欄が見えないことがある。押し切るときだけ確かめずに進む
+        if not force:
+            return 409, {
+                "ok": False,
+                "code": "input_unknown",
+                "error": f"入力欄を確かめられませんでした（{self_clear._safe_detail(e)}）。"
+                "書きかけが無いと分かっていれば「作業中でも止めて変える」で送り直してください",
+            }
+
+    launch_options = {key: wanted[key] for key in LAUNCH_OPTION_KEYS}
+    if wanted["chrome"] is not None:
+        launch_options["chrome"] = wanted["chrome"]
+    detail = {
+        "old_pid": session["pid"],
+        "changed": changed,
+        "previous_config": current,
+        "applied": wanted,
+    }
+    kept = auto.keep_marks.is_kept(session)
+    if "account" in changed:
+        # アカウントが変わるときは、会話の記録を移す先の置き場へ写して続きから起こす（移しの口に任せる）
+        status, body = move_account_request(
+            {
+                "project": session["project_key"],
+                "account": wanted["account"],
+                "carry_session": True,
+                "force": force,
+                "prompt": prompt,
+            },
+            source=source,
+            launch_options=launch_options,
+        )
+        if status == 200:
+            _carry_keep_mark(kept, body.get("session"))
+        # 移しの口の previous（前のアカウントの名前）はそのまま残す
+        return status, {**body, **detail}
+
+    # 同じ作業場のアカウントの移し（画面の「アカウントを移す」・API）とも重ねない
+    # （止めてから起こすまでの間に、移しが同じ会話を別のアカウントで起こさないように）
+    if not _move_lock.acquire(blocking=False):
+        return 409, {
+            "ok": False,
+            "code": "in_progress",
+            "error": "アカウントの移しが進行中です。終わってから送り直してください（何も止めていません）",
+        }
+    try:
+        # 確かめている間に、ほかの道（移し・終了）が先に止めていたら、何もせずに断る
+        if sm.find_session_by_pid(session["pid"]) is None:
+            return 409, {
+                "ok": False,
+                "code": "gone",
+                "error": "確かめている間にセッションが終わりました（何も起こしていません）。一覧を確かめてください",
+            }
+        try:
+            sm.stop_session(session["pid"])
+        except sm.SessionError as e:
+            # 一覧を読んでから止めるまでに自分で終わったものは、止まったものとして起こす（移しの口と同じ）
+            if sm.find_session_by_pid(session["pid"]) is not None:
+                return 502, {
+                    "ok": False,
+                    "error": f"セッションを止められませんでした（設定は変えていません）: {e}",
+                }
+        status, body = start_session_request(
+            {
+                **launch_options,
+                "project": session["project_key"],
+                "resume": session["session_id"],
+                "prompt": prompt,
+            },
+            source=source,
+        )
+    finally:
+        _move_lock.release()
+    new_session = body.get("session") or {}
+    if status != 200:
+        reason = (body.get("error") or "").rstrip("。")
+        if body.get("code") == "not_registered":
+            # 起こした claude は動いているかもしれない（起動直後の画面で止まっている等）。再開を勧めると
+            # 「起こしている途中」で断られるので、まず一覧に出るのを待ってもらう
+            error = (
+                f"前のセッションは止めて新しい設定で起こしましたが、claude 側への登録が間に合いませんでした"
+                f"（起こしたプロセス PID {body.get('pid')} は動いているかもしれません）。"
+                "少し待って一覧に出るかを確かめてください。出なければ PC で PID "
+                f"{body.get('pid')} を終了してから、開始画面の「続きから再開」で {session['session_id']} を選んでください"
+            )
+        else:
+            error = (
+                f"前のセッションは止めましたが、新しい設定で起こせませんでした: {reason}。"
+                f"会話は残っているので、開始画面の「続きから再開」で {session['session_id']} を選ぶと再開できます"
+            )
+        return 502, {
+            **detail,
+            "ok": False,
+            "code": body.get("code"),
+            "error": error,
+            "screen": body.get("screen"),
+            "pid": body.get("pid"),
+        }
+    _carry_keep_mark(kept, new_session)
+    return 200, {
+        **detail,
+        "ok": True,
+        "pid": new_session.get("pid"),
+        "session": new_session,
+        "session_id": new_session.get("session_id"),
+        "warning": body.get("warning"),
+    }
+
+
+def _carry_keep_mark(kept, new_session):
+    """「残す」印はプロセスごとなので、起こし直した先へ付け直す（失敗しても起こし直しは成功のまま）。"""
+    if not kept or not new_session:
+        return
+    try:
+        auto.keep_marks.set(new_session, True)
+    except Exception as e:
+        print(f"Error carrying keep mark: {e}", flush=True)
+
+
+@app.route("/api/sessions/<int:pid>/config")
+def api_session_config(pid):
+    """動いているセッションの今の設定と、変えられない理由（画面の「設定」が開くときに読む）。"""
+    status, body = session_config_request(pid)
+    return jsonify(body), status
+
+
+@app.route("/api/sessions/<int:pid>/reconfigure", methods=["POST"])
+def api_reconfigure_session(pid):
+    """動いているセッションの設定（アカウント・起動先・権限・モード・モデル・思考の深さ・Chrome）を変える。"""
+    status, body = reconfigure_request(
+        pid, request.get_json(silent=True), source=_request_source()
+    )
+    print(
+        f"[Reconfigure] pid={pid} ok={body.get('ok')} changed={body.get('changed')} "
+        f"new_pid={body.get('pid')} error={body.get('error')}",
+        flush=True,
+    )
+    broadcast_sessions()
+    return jsonify(body), status
+
+
 @socketio.on("send_to_session")
 def handle_send_to_session(message):
     """Socket.IO 版の送信。``{"pid", "clear", "text", "wait_idle_sec", "preamble",
@@ -1891,6 +3003,11 @@ def handle_connect():
         )
         return False
     sid = request.sid
+    if request.args.get("page") == "chat":
+        # 会話の画面は自分の pid だけを購読する（一覧の一式は送らず、一覧の定期配信の数にも入れない）
+        with clients_lock:
+            chat_sids.add(sid)
+        return None
     print(f"[WebSocket] Client connected: {sid}")
 
     with clients_lock:
@@ -1924,9 +3041,82 @@ def handle_connect():
 def handle_disconnect():
     """切断時の後片付け。接続数が 0 になれば定期配信は止まる。"""
     global connected_clients
+    with clients_lock:
+        was_chat = request.sid in chat_sids
+        chat_sids.discard(request.sid)
+    # 一覧の画面から chat_subscribe されても購読を残さない（接続の種類に関わらず外す・評価1周目 M2）
+    chat_hub.unsubscribe(request.sid)
+    if was_chat:
+        return
     print(f"[WebSocket] Client disconnected: {request.sid}")
     with clients_lock:
         connected_clients = max(0, connected_clients - 1)
+
+
+def _chat_room(pid):
+    return f"chat:{pid}"
+
+
+@socketio.on("chat_subscribe")
+def handle_chat_subscribe(message):
+    """会話の画面が pid を購読する。``{"pid", "session_id", "offset"}``（offset は最初の頁の end）。
+
+    以後、増えた項目（chat_items）・/clear で会話が変わった（chat_reset）・状態の変わり目（chat_status）・
+    プロセスが居なくなった（chat_gone）を、その pid の room へ送る。1つの画面は1つの pid だけ。
+    """
+    message = message if isinstance(message, dict) else {}
+    try:
+        pid = int(message.get("pid"))
+        offset = message.get("offset")
+        offset = None if offset is None else max(0, int(offset))
+    except (TypeError, ValueError):
+        emit("chat_error", {"error": "pid・offset は数で指定してください"})
+        return
+    state = sm._read_state(pid)
+    if state and (not sm.is_session_alive(state) or sm.is_relogin_session(state)):
+        state = None
+    previous = chat_hub.unsubscribe(request.sid)
+    if previous is not None:
+        leave_room(_chat_room(previous))
+    join_room(_chat_room(pid))
+    for event, payload in chat_hub.subscribe(
+        request.sid, pid, message.get("session_id"), offset, state
+    ):
+        emit(event, payload)
+
+
+@socketio.on("chat_unsubscribe")
+def handle_chat_unsubscribe(message=None):
+    """会話の画面の購読をやめる。"""
+    pid = chat_hub.unsubscribe(request.sid)
+    if pid is not None:
+        leave_room(_chat_room(pid))
+
+
+def chat_feed_tick():
+    """購読のある pid ごとに差分を読み、その room へ送る（1回ぶん）。"""
+    for pid in chat_hub.pids():
+        try:
+            state = sm._read_state(pid)
+            if state and (
+                not sm.is_session_alive(state) or sm.is_relogin_session(state)
+            ):
+                state = None
+            for event, payload in chat_hub.tick(pid, state):
+                socketio.emit(event, payload, room=_chat_room(pid))
+        except Exception as e:
+            # 1つの pid の失敗でほかの画面を止めない
+            safe_console.say(f"Error in chat feed pid={pid}: {e}", flush=True)
+
+
+def chat_feed_loop():
+    """会話の画面の差分読みを回す常駐タスク（購読が0なら何も読まない）。"""
+    while True:
+        socketio.sleep(CHAT_POLL_INTERVAL_SEC)
+        try:
+            chat_feed_tick()
+        except Exception as e:
+            safe_console.say(f"Error in chat feed: {e}", flush=True)
 
 
 @socketio.on("add_snippet")
@@ -2090,8 +3280,12 @@ def handle_suggest_project_name(message):
     if settings.get("auto_naming_enabled", True) is False:
         # ollama の無い機械では呼ばずに日時の名前にする（待たせない）
         name, error = pm.fallback_project_name(), None
+        naming = {"backend": None, "tried": []}
     else:
-        name, error = pm.generate_project_name(text, settings)
+        # 名前づけの claude -p は、画面で選んだアカウント（無ければ新規作成の既定）の置き場で起こす
+        name, error, naming = pm.generate_project_name_detail(
+            text, settings, account=(message.get("account") or None)
+        )
 
     emit(
         "project_name_suggested",
@@ -2099,6 +3293,8 @@ def handle_suggest_project_name(message):
             "name": name,
             "parent": get_project_root_key(),
             "error": error,
+            # どの方式で名前がついたか（backend。日時の名前なら None）と、試した方式ごとの落ちた理由（tried）
+            "naming": naming,
         },
         room=sid,
     )
@@ -2518,6 +3714,9 @@ def build_sessions_payload():
     except Exception as e:
         print(f"Error describing usage: {e}", flush=True)
 
+    # 最後の発言・応答の時刻と、文脈の上限・使用%（行ごとに受ける。1行の失敗で一覧を落とさない）
+    annotate_activity(sessions, settings)
+
     # 「残す」印（自動の区切り・起こし直しから外す。利用者だけが付け外しする）
     try:
         marks = auto.keep_marks.all()
@@ -2542,6 +3741,70 @@ def build_sessions_payload():
     }
 
 
+def annotate_activity(sessions, settings):
+    """一覧の各行に最後の入力・応答の時刻（last_user_at・last_assistant_at）と、
+    usage の文脈の上限（context_window・context_pct・context_window_source・model）を足す。
+
+    上限の決め方は session_activity.resolve_context_window
+    （statusline → 設定 → statusline で学んだモデルごとの上限 → [1m] → 観測 → 20万）。
+    読めない・例外は行ごとに受けて None にする。使用量（usage）が作れなかった行は usage を None のまま残す。
+    """
+    try:
+        statusline_dirs = {
+            a["name"]: a.get("statusline_dir") for a in accounts.definitions()
+        }
+    except Exception as e:
+        print(f"Error reading accounts for context window: {e}", flush=True)
+        statusline_dirs = {}
+    try:
+        # statusline の無いアカウント（account_a 等）の行も、ほかのアカウントの写しからモデルごとの上限を引けるように
+        learned = session_activity.learned_windows(statusline_dirs.values())
+    except Exception as e:
+        print(f"Error learning context windows: {e}", flush=True)
+        learned = {}
+    for session in sessions:
+        path = transcript_path_for(session.get("cwd"), session.get("session_id"))
+        try:
+            times = turn_times.times(path)
+        except Exception as e:
+            print(f"Error reading turn times: {e}", flush=True)
+            times = {}
+        session["last_user_at"] = times.get("last_user_at")
+        session["last_assistant_at"] = times.get("last_assistant_at")
+        info = session.get("usage")
+        if not isinstance(info, dict):
+            # 使用量の組み立てが落ちた行（前の表示＝使用量の行なし に戻す）
+            session["usage"] = None
+            continue
+        try:
+            tokens, transcript_model = (
+                usage.context_info(path) if path else (None, None)
+            )
+            if info.get("context_tokens") is not None:
+                tokens = info["context_tokens"]
+            info.update(
+                session_activity.resolve_context_window(
+                    session.get("session_id"),
+                    statusline_dirs.get(session.get("account")),
+                    settings,
+                    session_activity.launch_model_of(session),
+                    transcript_model,
+                    tokens,
+                    learned,
+                )
+            )
+        except Exception as e:
+            print(f"Error resolving context window: {e}", flush=True)
+            info.update(
+                {
+                    "context_window": None,
+                    "context_pct": None,
+                    "context_window_source": None,
+                    "model": None,
+                }
+            )
+
+
 def account_usage_view(account, usage_info):
     """画面に出すアカウントの使用%の形（一覧と /api/accounts で共通）。
 
@@ -2550,6 +3813,8 @@ def account_usage_view(account, usage_info):
     rule = accounts.policy(account)
     over = accounts.over_detail(account, usage_info)
     return {
+        # 方式と使える機能（provider・provider_label・features・env_keys。環境変数は名前だけで値は出さない）
+        **accounts.provider_view(account),
         "five_hour": usage_info["five_hour"],
         "weekly": usage_info["weekly"],
         "five_hour_max_pct": rule["five_hour_max_pct"],
@@ -3131,8 +4396,25 @@ def api_integration_spec():
 # アカウントを移した後の最初の一言の既定（会話を持ち越さない移し。新しい会話なので引き継ぎを読ませる）
 MOVE_DEFAULT_PROMPT = (
     "アカウントを {label} へ移して起こし直しました。前の会話は持ち越していません。"
-    "このフォルダの NOW.md（無いか空なら README.md）を読んで、続きから進めてください。"
+    "このフォルダの {handoff}を読んで、続きから進めてください。"
 )
+
+
+def handoff_names():
+    """引き継ぎファイルの名前 (handoff_file, handoff_fallback か None)。設定（self_clear.text_config）から読む。"""
+    try:
+        cfg = self_clear.text_config()
+        return cfg["handoff_file"], cfg["handoff_fallback"]
+    except Exception as e:  # 設定の読み違いで移しの文・画面を落とさない
+        print(f"Error reading handoff names: {e}", flush=True)
+        return self_clear.DEFAULT_HANDOFF_FILE, self_clear.DEFAULT_HANDOFF_FALLBACK
+
+
+def handoff_phrase(empty="無いか空なら"):
+    """「NOW.md（無いか空なら README.md）」の形の文（後ろ盾が無ければ名前だけ）。"""
+    primary, fallback = handoff_names()
+    return f"{primary}（{empty} {fallback}）" if fallback else primary
+
 
 # 会話を持ち越したとき（carry_session）の最初の一言
 MOVE_CARRY_PROMPT = (
@@ -3269,8 +4551,12 @@ def _sessions_in(path):
     return [s for s in sm.list_sessions() if sm._same_path(s.get("cwd") or "", path)]
 
 
-def move_account_request(message, source="api"):
+def move_account_request(message, source="api", launch_options=None):
     """作業場のアカウントを移す: 割り当てを書き換え → 動いているものを止める → 移す先で起こす。
+
+    launch_options（呼び手の Python から・ボディでは受けない）を渡すと、起こすときの起動オプションを
+    元のコマンドラインから読んだ値とボディの値で組み立てずに、これそのものにする
+    （一覧の「設定」で「既定」へ戻した項目を、元の値で埋め戻さないため）。
 
     ボディ: ``{"project", "account": "<移す先>", "prompt": "起こし直しの最初の一言（省略で既定の文）",
     "launch": true（false なら起こさない）, "force": false（作業中でも止める）,
@@ -3461,11 +4747,16 @@ def move_account_request(message, source="api"):
         # （移す先に前の会話が残っていても、黙ってそれを続けない）。前の起動先セッションは引き継ぐ
         default_prompt = MOVE_CARRY_PROMPT if carry else MOVE_DEFAULT_PROMPT
         prompt = (message.get("prompt") or "").strip() or default_prompt.format(
-            label=target["label"]
+            label=target["label"], handoff=handoff_phrase()
         )
+        explicit_options = launch_options is not None
+        if not explicit_options:
+            launch_options = {
+                **carried_options,
+                **{k: message.get(k) for k in LAUNCH_OPTION_KEYS if message.get(k)},
+            }
         launch = {
-            **carried_options,
-            **{k: message.get(k) for k in LAUNCH_OPTION_KEYS if message.get(k)},
+            **launch_options,
             "project": project_key,
             "prompt": prompt,
             "account": target["name"],
@@ -3480,7 +4771,8 @@ def move_account_request(message, source="api"):
         else:
             launch["new"] = True
         if (
-            not launch.get("win_session")
+            not explicit_options
+            and not launch.get("win_session")
             and running
             and running[0].get("win_session") is not None
         ):
@@ -3619,12 +4911,25 @@ def wait_for_session(pid, timeout=45):
         for session in sm.list_sessions():
             if str(session.get("pid")) == str(pid):
                 latest = session
-                if session.get("url"):
+                # claude.ai のリンクが付かない方式（API キー等）・設定 remote_control が off なら、
+                # 登録（状態ファイル）が見えた時点で返す（来ない bridgeSessionId を45秒待たない）
+                if session.get("url") or not _expects_link(session):
                     session["project_key"] = project_key_for_path(session.get("cwd"))
                     return session
     if latest:
         latest["project_key"] = project_key_for_path(latest.get("cwd"))
     return latest
+
+
+def _expects_link(session):
+    """このセッションに claude.ai のリンク（bridgeSessionId）が付く見込みがあるか。"""
+    try:
+        if accounts.remote_control_mode() == "off":
+            return False
+        return accounts.feature_enabled(session.get("account"), "remote_link")
+    except Exception:
+        # 読めなければ今までどおり待つ
+        return True
 
 
 def stop_session_request(pid):
@@ -3712,6 +5017,9 @@ if __name__ == "__main__":
     # セッション一覧の定期配信を開始する（状態 idle/busy の追従用）
     socketio.start_background_task(sessions_poll_loop)
 
+    # 会話の画面（/chat/<pid>）の差分読み（購読のある pid だけ・1秒ごと）
+    socketio.start_background_task(chat_feed_loop)
+
     # 今週の使用量の集計を回す（1回目は週の始まりからの分を読むので数秒かかる）
     socketio.start_background_task(usage_refresh_loop)
 
@@ -3739,6 +5047,15 @@ if __name__ == "__main__":
     print(f" Settings File: {SETTINGS_FILE}")
     print(f" Machine: {machine_name(settings)}  Listen: {host}:{port}")
     print(f" Projects: {DEVELOPING_DIR} / {WORKING_DIR}")
+    print(
+        f" Claude: provider={settings.get('claude_provider') or 'subscription'}"
+        f"  remote_control={accounts.remote_control_mode(settings)}"
+    )
+    try:
+        for _name, _error in accounts.account_warnings():
+            print(f" [警告] アカウント {_name} は使えません: {_error}")
+    except Exception as _e:
+        print(f" [警告] アカウントの定義を読めませんでした: {_e}")
     print(f" Access URL: http://localhost:{port}/")
     print(
         f" Allowed networks: {[str(n) for n in guard.networks] or 'all'}"

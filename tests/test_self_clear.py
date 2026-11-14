@@ -884,6 +884,69 @@ class TestWatch(_TempDir):
             sm.PASTE_THRESHOLD_CHARS,
         )
 
+    def _settings(self, **values):
+        """設定ファイル（一時）に values を書き、区切りの道に読ませる。"""
+        path = os.path.join(self.tmp.name, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(values, f, ensure_ascii=False)
+        patcher = mock.patch.object(sc, "SETTINGS_FILE", path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(sc.reset_settings_cache)
+        sc.reset_settings_cache()
+
+    def test_custom_resume_text_from_settings(self):
+        # 設定で差し替えた本文を /clear の後に送る（{path} に引き継ぎのパス）
+        self._settings(
+            self_clear_resume_text="区切り直しました（自動）。{path} を読んで続けてください。",
+            self_clear_auto_resume_text="自動で区切り直しました。{path} を読み、やりかけがあれば続けて。",
+        )
+        entry, send, _ = self._run(lambda now: self._st("idle"))
+        self.assertEqual(entry["outcome"], "done")
+        self.assertEqual(
+            send.call_args[1]["text"],
+            f"区切り直しました（自動）。{self.handoff} を読んで続けてください。",
+        )
+        # 送った本文は人の発言に数えない（設定の文の頭も自動の文として認める）
+        self.assertFalse(
+            sc.is_human_utterance(_prompt(send.call_args[1]["text"], {"kind": "human"}))
+        )
+        # 既定の文の頭も引き続き認める（過去の会話記録の分）
+        self.assertFalse(
+            sc.is_human_utterance(
+                _prompt(sc.RESUME_TEXT.format(path="C:/x"), {"kind": "human"})
+            )
+        )
+        self.assertTrue(sc.is_human_utterance(_prompt("やって", {"kind": "human"})))
+
+    def test_too_long_custom_resume_text_falls_back(self):
+        # 貼り付け扱いになる長さなら既定の文で送る（頭で見分けられなくなるため）
+        self._settings(self_clear_resume_text="区切り直しました。{path}" + "あ" * 900)
+        text = sc.resume_text_for("C:/w/NOW.md")
+        self.assertEqual(text, sc.RESUME_TEXT.format(path="C:/w/NOW.md"))
+
+    def test_idle_stable_sec_from_reservation(self):
+        # 入力待ちが続く秒数は予約に入った値（設定 self_clear_idle_stable_sec）で数える
+        clock = FakeClock()
+        reservation = self._reservation()
+        reservation["idle_stable_sec"] = 30
+        send = mock.Mock(
+            return_value={"session_id_before": "sess-a", "session_id_after": "sess-b"}
+        )
+        with mock.patch.object(
+            sm, "_read_state", return_value=self._st("idle")
+        ), mock.patch.object(
+            sm, "is_session_alive", return_value=True
+        ), mock.patch.object(
+            sm, "_process_create_time", return_value=123.0
+        ), mock.patch.object(
+            sm, "send_to_session", send
+        ):
+            entry = sc._watch(reservation, sleep=clock.sleep, clock=clock.time)
+        self.assertEqual(entry["outcome"], "done")
+        self.assertGreaterEqual(clock.now, 30)
+        self.assertLess(clock.now, 35)
+
     def test_sends_after_stable_idle(self):
         entry, send, clock = self._run(
             lambda now: self._st("busy" if now < 5 else "idle")

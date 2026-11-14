@@ -1,0 +1,1149 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>ファイルとメモ（PID {{ pid }}）</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600&display=swap" rel="stylesheet">
+    <style>
+        /* 一覧（index.html）・会話の画面（chat.html）と同じ色 */
+        :root {
+            --bg-color: #0b0f19;
+            --card-bg: #121824;
+            --accent-color: #3b82f6;
+            --text-color: #e2e8f0;
+            --muted-color: #94a3b8;
+            --btn-bg: #1e293b;
+            --btn-active: #334155;
+            --btn-border: #475569;
+            --warn: #f59e0b;
+            --danger: #ef4444;
+            --ok: #10b981;
+            color-scheme: dark;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+        html, body { height: 100%; }
+        body {
+            font-family: 'Outfit', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: var(--bg-color); color: var(--text-color);
+            display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden;
+        }
+        header {
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            padding: 8px 12px; display: flex; align-items: center; gap: 8px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.1); flex: none;
+        }
+        /* 押しやすく（高さ 36px 以上・評価1周目 見た目 L8）。横の余白は小さくして 360px で題名を潰しすぎない */
+        header a.back {
+            color: var(--accent-color); text-decoration: none; font-size: 0.85rem; white-space: nowrap;
+            display: inline-flex; align-items: center; min-height: 36px; padding: 0 4px;
+        }
+        .title { flex: 1; min-width: 0; }
+        .title .name { font-size: 0.95rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        /* 作業フォルダは見分けの付く後ろを残す（先頭を省く・全体は title・評価1周目 見た目 L6） */
+        .title .sub {
+            font-size: 0.7rem; color: var(--muted-color); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+            direction: rtl; text-align: left;
+        }
+        .title .sub bdi { direction: ltr; unicode-bidi: isolate; }
+        .tabs { display: flex; flex: none; border-bottom: 1px solid rgba(255, 255, 255, 0.1); }
+        .tabs button {
+            flex: 1; background: none; border: none; color: var(--muted-color); font: inherit; font-size: 0.9rem;
+            padding: 10px 0; cursor: pointer; border-bottom: 2px solid transparent; min-height: 44px;
+        }
+        .tabs button.active { color: var(--text-color); border-bottom-color: var(--accent-color); font-weight: 600; }
+        .pane { flex: 1; min-height: 0; display: none; flex-direction: column; }
+        .pane.active { display: flex; }
+        .bar { flex: none; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+        .crumbs { flex: none; padding: 6px 12px; font-size: 0.8rem; overflow-wrap: anywhere; color: var(--muted-color); }
+        .crumbs a { color: var(--accent-color); text-decoration: none; cursor: pointer; }
+        .list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+        .row {
+            display: flex; align-items: center; gap: 8px; padding: 0 12px; min-height: 44px;
+            border-bottom: 1px solid rgba(255,255,255,0.04); cursor: pointer; font-size: 0.88rem;
+        }
+        .row:active { background: var(--btn-active); }
+        /* 札は折り返さない・幅は中身に合わせる（評価1周目 見た目 中4）。ファイルの札は拡張子を罫線なしで */
+        .row .kind {
+            flex: none; min-width: 3.4em; font-size: 0.65rem; text-align: center; border-radius: 3px; padding: 1px 4px;
+            white-space: nowrap; color: var(--muted-color); border: 1px solid transparent;
+        }
+        .row.dir .kind, .row.link .kind, .row.outside .kind { border-color: var(--btn-border); }
+        .row.dir .kind { color: #fde68a; border-color: var(--warn); }
+        /* 外を指すリンクの札は灰色（開けないことが分かるように・評価2周目 低） */
+        .row.outside .kind, .row.outside.dir .kind { color: var(--muted-color); border-color: var(--btn-border); }
+        .row:focus-visible { outline: 2px solid var(--accent-color); outline-offset: -2px; }
+        .row .nm { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+        .row.dir .nm { font-weight: 600; }
+        .row.hidden .nm { opacity: 0.65; }
+        .row.outside { cursor: default; opacity: 0.55; }
+        .row .meta { flex: none; font-size: 0.68rem; color: var(--muted-color); text-align: right; white-space: nowrap; }
+        .muted { color: var(--muted-color); }
+        .note { padding: 8px 12px; font-size: 0.75rem; color: var(--muted-color); }
+        .util-btn {
+            background-color: var(--btn-bg); color: var(--text-color); border: 1px solid var(--btn-border);
+            border-radius: 4px; padding: 6px 10px; font-size: 0.8rem; font-weight: 600; cursor: pointer; font-family: inherit;
+            min-height: 36px;
+        }
+        .util-btn:active { background-color: var(--btn-active); }
+        .util-btn:disabled { opacity: 0.5; cursor: default; }
+        .util-btn.primary { background-color: rgba(59, 130, 246, 0.25); color: #dbeafe; border-color: var(--accent-color); }
+        .util-btn.warn { background-color: rgba(245, 158, 11, 0.18); color: #fde68a; border-color: rgba(245, 158, 11, 0.6); }
+        select { background: var(--btn-bg); color: var(--text-color); border: 1px solid var(--btn-border); border-radius: 4px; padding: 6px; font: inherit; font-size: 0.8rem; min-height: 36px; max-width: 100%; }
+        .spacer { flex: 1; }
+        .editor { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+        .info { flex: none; padding: 4px 12px; font-size: 0.72rem; color: var(--muted-color); overflow-wrap: anywhere; }
+        .info .warn { color: #fcd34d; }
+        textarea {
+            flex: 1; min-height: 0; width: 100%; resize: none; background: var(--bg-color); color: var(--text-color);
+            border: none; border-top: 1px solid rgba(255,255,255,0.08); padding: 10px 12px;
+            font-family: ui-monospace, Consolas, monospace; font-size: 14px; line-height: 1.45; tab-size: 4;
+            white-space: pre; overflow: auto;
+        }
+        textarea.wrap { white-space: pre-wrap; }
+        /* iOS は 16px 未満の入力欄・選択をタップすると拡大するので、指の端末では 16px（評価1周目 見た目 L7） */
+        @media (pointer: coarse) { textarea, select, input { font-size: 16px; } }
+        /* 折り返しの今の状態（押した状態の印・評価1周目 見た目 L3） */
+        .util-btn[aria-pressed="true"] { background-color: rgba(59, 130, 246, 0.25); border-color: var(--accent-color); color: #dbeafe; }
+        .viewer { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
+        .viewer img { max-width: 100%; height: auto; background: repeating-conic-gradient(#1e293b 0% 25%, #0f172a 0% 50%) 50% / 16px 16px; }
+        .reason { padding: 12px; margin: 12px; border: 1px solid var(--btn-border); border-radius: 6px; font-size: 0.85rem; overflow-wrap: anywhere; }
+        .banner { flex: none; margin: 6px 12px; padding: 8px 10px; border-radius: 6px; font-size: 0.82rem; display: none; overflow-wrap: anywhere; }
+        .banner.err { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.5); color: #fecaca; }
+        .banner.warn { background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.6); color: #fde68a; }
+        .banner .acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+        /* 衝突の帯は1段に収める（評価2周目 M1） */
+        .conflict-head { display: flex; gap: 8px; align-items: center; }
+        .conflict-help { font-size: 0.72rem; opacity: 0.9; margin-top: 4px; }
+        .conflict-acts { flex-wrap: nowrap; }
+        .conflict-acts .util-btn { flex: 1 1 0; min-width: 0; padding: 6px 4px; white-space: nowrap; }
+        #conflict-banner { padding: 6px 8px; }
+        #conflict-banner.folded #conflict-body { display: none; }
+        /* 編集欄は少なくとも 150px 見えるように。欄の上が多すぎるときは列ごとスクロールする */
+        #file-view { overflow-y: auto; }
+        #editor { min-height: 150px; }
+        /* 開いたファイルの情報: パスは1行で先頭を省く（後ろの名前を残す）・ほかの情報も1行 */
+        .info .pathline, .info .bits { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .info .pathline { direction: rtl; text-align: left; }
+        .info .notes { display: block; overflow-wrap: anywhere; }
+        .info .pathline bdi { direction: ltr; unicode-bidi: isolate; }
+        .banner.persist { position: relative; padding-right: 44px; }
+        .banner .close {
+            position: absolute; right: 4px; top: 4px; background: none; border: none; color: inherit;
+            font-size: 1.1rem; width: 36px; height: 36px; cursor: pointer;
+        }
+        .dirty { color: #fcd34d; font-weight: 600; }
+        .toast {
+            position: fixed; left: 50%; top: 60px; transform: translateX(-50%); max-width: calc(100% - 32px);
+            background: #1e293b; border: 1px solid var(--btn-border); color: var(--text-color); padding: 8px 12px;
+            border-radius: 6px; font-size: 0.8rem; display: none; z-index: 50; overflow-wrap: anywhere;
+            pointer-events: none; box-shadow: 0 2px 10px rgba(0,0,0,0.5);
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <a class="back" href="/chat/{{ pid }}" data-leave="1">← 会話</a>
+        <div class="title">
+            <div class="name" id="page-name">PID {{ pid }}</div>
+            <div class="sub" id="page-sub">読み込み中…</div>
+        </div>
+        <a class="back" href="/" data-leave="1">一覧</a>
+    </header>
+    <!-- セッションが終わったときの消えない帯（書きかけを写せるように） -->
+    <div class="banner err persist" id="gone-banner">
+        <button class="close" onclick="hideBanner('gone-banner')" title="閉じる">×</button>
+        <div id="gone-text"></div>
+        <div class="acts">
+            <button class="util-btn" onclick="copyAll()">書きかけを全部コピー</button>
+            <a class="util-btn" href="/" style="text-decoration:none; line-height:1.9;">一覧へ</a>
+        </div>
+    </div>
+    <div class="tabs">
+        <button id="tab-files" onclick="showTab('files')">ファイル</button>
+        <button id="tab-memo" onclick="showTab('memo')">メモ</button>
+    </div>
+
+    <!-- ファイル -->
+    <section class="pane" id="pane-files">
+        <div class="banner err persist" id="files-banner">
+            <button class="close" onclick="hideBanner('files-banner')" title="閉じる">×</button>
+            <div id="files-banner-text"></div>
+        </div>
+        <!-- 一覧 -->
+        <div id="list-view" style="display:flex; flex-direction:column; flex:1; min-height:0;">
+            <div class="bar">
+                <select id="root-select" style="display:none;" onchange="go(this.value, '')" title="開く根"></select>
+                <button class="util-btn" onclick="newItem('file')">＋ ファイル</button>
+                <button class="util-btn" onclick="newItem('dir')">＋ フォルダ</button>
+                <span class="spacer"></span>
+                <button class="util-btn" onclick="loadList()">再読込</button>
+            </div>
+            <div class="crumbs" id="crumbs"></div>
+            <div class="list" id="list"></div>
+        </div>
+        <!-- 開いたファイル -->
+        <div id="file-view" class="editor" style="display:none;">
+            <div class="bar">
+                <button class="util-btn" onclick="closeFile()">← 一覧</button>
+                <span class="spacer"></span>
+                <button class="util-btn" id="btn-wrap" onclick="toggleWrap()" style="display:none;" aria-pressed="false" title="長い行を欄の幅で折り返す（押すたびに切り替え）">折り返し</button>
+                <button class="util-btn" id="btn-preview" onclick="previewSvg()" style="display:none;">絵で見る</button>
+                <button class="util-btn" id="btn-reload" onclick="reloadFile()">読み直す</button>
+                <button class="util-btn" id="btn-saveas" onclick="saveAs()" style="display:none;">別名で保存</button>
+                <button class="util-btn primary" id="btn-save" onclick="saveFile()" style="display:none;">保存</button>
+            </div>
+            <div class="info" id="file-info"></div>
+            <!-- 保存の失敗は消えない帯に出す（評価1周目 見た目 中2） -->
+            <div class="banner err persist" id="save-banner">
+                <button class="close" onclick="hideBanner('save-banner')" title="閉じる">×</button>
+                <div id="save-banner-text"></div>
+                <div class="acts" id="save-banner-acts"></div>
+            </div>
+            <!-- 衝突の帯: ボタンは1段の短い字・説明は文へ・たためる（360×640 でも編集欄が見えるように・評価2周目 M1） -->
+            <div class="banner warn" id="conflict-banner">
+                <div class="conflict-head">
+                    <span id="conflict-text" style="flex:1; min-width:0;"></span>
+                    <button class="util-btn" id="conflict-fold" onclick="foldConflict()" title="帯をたたむ／広げる">たたむ</button>
+                </div>
+                <div id="conflict-body">
+                    <div id="conflict-help" class="conflict-help"></div>
+                    <div class="acts conflict-acts">
+                        <button class="util-btn" id="conflict-reload" onclick="reloadFile()" title="自分の書き換えを捨てて今の版を開く">捨てて読み直す</button>
+                        <button class="util-btn primary" onclick="saveAs()">別名で保存</button>
+                        <button class="util-btn" id="conflict-theirs" onclick="viewTheirs()">相手の版</button>
+                    </div>
+                </div>
+            </div>
+            <!-- 相手の版（衝突のとき・読み取り専用） -->
+            <div id="theirs" style="display:none; flex-direction:column; flex:none; max-height:35%; min-height:0; margin:0 12px 6px; border:1px solid var(--warn); border-radius:6px;">
+                <div class="bar" style="padding:4px 8px;">
+                    <span class="info" id="theirs-info" style="flex:1; padding:0;"></span>
+                    <button class="util-btn" onclick="hideTheirs()">閉じる</button>
+                </div>
+                <pre id="theirs-text" style="margin:0; padding:8px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-family:ui-monospace, Consolas, monospace; font-size:0.8rem;"></pre>
+            </div>
+            <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off" style="display:none;"></textarea>
+            <div class="viewer" id="viewer" style="display:none;"></div>
+        </div>
+    </section>
+
+    <!-- メモ -->
+    <section class="pane" id="pane-memo">
+        <div class="bar">
+            <button class="util-btn primary" id="memo-save" onclick="saveMemo()">保存</button>
+            <button class="util-btn" onclick="loadMemo(true)">読み直す</button>
+            <span class="spacer"></span>
+            <button class="util-btn warn" id="memo-send" onclick="sendMemo()" title="選んだ部分（選んでいなければ全体）をこのセッションへ送る">子へ送る</button>
+        </div>
+        <div class="info" id="memo-info">読み込み中…</div>
+        <div class="banner err persist" id="memo-banner">
+            <button class="close" onclick="hideBanner('memo-banner')" title="閉じる">×</button>
+            <div id="memo-banner-text"></div>
+        </div>
+        <div class="banner warn" id="memo-conflict">
+            <div id="memo-conflict-text"></div>
+            <div class="acts">
+                <button class="util-btn" onclick="loadMemo(true, true)">読み直す（自分の書き換えは捨てる）</button>
+                <button class="util-btn primary" onclick="overwriteMemo()">自分の版で上書きする</button>
+            </div>
+        </div>
+        <textarea id="memo" class="wrap" spellcheck="false" placeholder="この作業場のメモ（アプリの保存場所に置きます・作業フォルダには書きません）。選んだ部分か全体を「子へ送る」で送れます。"></textarea>
+    </section>
+    <div class="toast" id="toast"></div>
+
+    <script>
+        const PID = {{ pid | tojson }};
+        const HEADERS = { "Content-Type": "application/json", "X-Claude-Web-App-Screen": "1" };
+        const ENC_LABELS = { "utf-8": "UTF-8", "utf-8-sig": "UTF-8（BOM 付き）", "cp932": "cp932（Shift_JIS）" };
+        const NL_LABELS = { crlf: "CRLF", lf: "LF" };
+        // 書きかけの控え（この端末だけ・開き直したときに戻せる）の鍵の頭
+        const DRAFT_PREFIX = "cwaFileDraft:";
+        const MEMO_DRAFT_PREFIX = "cwaMemoDraft:";
+
+        let root = "";            // 根の id（空なら作業フォルダ）
+        let curPath = "";
+        let opened = null;        // 開いたファイル（read の応答）
+        let openedText = "";      // 開いた・保存したときの文（書き換えたかを見る）
+        let memo = { text: "", sha256: null };
+        let memoDirty = false;
+        let managed = true;
+        let sessionName = "";
+        let previewUrl = null;
+        let savingFile = false;   // 保存の途中（Ctrl+S の二重送りを止める・評価1周目 見た目 中1）
+        let savingMemo = false;
+        let sessionGone = false;
+
+        function escapeHtml(text) {
+            return String(text === null || text === undefined ? "" : text)
+                .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+        }
+        let toastTimer = null;
+        function showToast(text, ms) {
+            const el = document.getElementById("toast");
+            el.innerText = text;
+            el.style.display = "block";
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => { el.style.display = "none"; }, ms || 4000);
+        }
+        // 消えない帯（閉じるボタンで閉じる）
+        function showBanner(id, text) {
+            const el = document.getElementById(id);
+            document.getElementById(`${id}-text`).innerText = text || "";
+            el.style.display = text ? "block" : "none";
+        }
+        function hideBanner(id) {
+            document.getElementById(id).style.display = "none";
+        }
+        function fmtSize(n) {
+            if (n === null || n === undefined) return "";
+            if (n < 1024) return `${n} B`;
+            if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+            return `${(n / 1024 / 1024).toFixed(1)} MB`;
+        }
+        function fmtTime(ms) {
+            if (!ms) return "";
+            const d = new Date(ms);
+            const p = (v) => String(v).padStart(2, "0");
+            const now = new Date();
+            const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+            if (d.toDateString() === now.toDateString()) return hm;
+            return `${d.getFullYear() === now.getFullYear() ? "" : d.getFullYear() + "/"}${p(d.getMonth() + 1)}/${p(d.getDate())} ${hm}`;
+        }
+        async function api(url, options) {
+            let res;
+            try {
+                res = await fetch(url, Object.assign({ headers: HEADERS }, options || {}));
+            } catch (e) {
+                return { status: 0, data: { ok: false, error: `通信に失敗しました（${e.message}）。電波や接続を確かめてください` } };
+            }
+            const data = await res.json().catch(() => ({ ok: false, error: `応答を読めませんでした（HTTP ${res.status}）` }));
+            // セッションが終わった（ファイルが無いときは code が missing なので見分けられる）
+            if (res.status === 404 && data.code === "not_found") markGone();
+            return { status: res.status, data };
+        }
+        function q(params) {
+            return Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+        }
+        function fileDirty() {
+            return !!(opened && opened.kind === "text" && document.getElementById("editor").value !== openedText);
+        }
+        function anyDirty() {
+            return fileDirty() || memoDirty;
+        }
+
+        // --- 書きかけの控え（localStorage・評価1周目 見た目 高2） -------------------
+        function storeGet(key) {
+            try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : null; } catch (e) { return null; }
+        }
+        // 控えを残せなかった（容量・私的ブラウズ）ことは帯で1度だけ知らせる（評価2周目 M2）
+        let draftWarned = false;
+        function storeSet(key, value, bannerId) {
+            try {
+                localStorage.setItem(key, JSON.stringify(value));
+                return true;
+            } catch (e) {
+                if (!draftWarned && bannerId) {
+                    draftWarned = true;
+                    showBanner(bannerId, "この端末に書きかけの控えを残せませんでした（容量がいっぱいか、控えを残せない閲覧の形です）。閉じる前に保存してください。");
+                }
+                return false;
+            }
+        }
+        function storeDel(key) {
+            try { localStorage.removeItem(key); } catch (e) { /* 消せなくても動く */ }
+        }
+        // 鍵に pid は入れない（起こし直して pid が変わっても戻せる・評価2周目 M2）。
+        // ファイルは根の id（パスから決まる）と実体の相対パス、メモは作業場の鍵だけ。pid は値の側に持つ
+        function fileDraftKey(d) {
+            return `${DRAFT_PREFIX}${root}:${d.path}`;
+        }
+        function memoDraftKey() {
+            return `${MEMO_DRAFT_PREFIX}${memo.key || ""}`;
+        }
+        // 14日より古い控え・読めない控えを掃除する（開いたときに1回）
+        const DRAFT_MAX_AGE_MS = 14 * 24 * 3600 * 1000;
+        function sweepDrafts() {
+            try {
+                const now = Date.now();
+                const keys = [];
+                for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i));
+                for (const key of keys) {
+                    if (!key || !(key.startsWith(DRAFT_PREFIX) || key.startsWith(MEMO_DRAFT_PREFIX))) continue;
+                    const v = storeGet(key);
+                    if (!v || typeof v.at !== "number" || now - v.at > DRAFT_MAX_AGE_MS) storeDel(key);
+                }
+            } catch (e) { /* 掃除できなくても動く */ }
+        }
+        let draftTimer = null;
+        let memoTimer = null;
+        function rememberFileDraft() {
+            if (!opened || opened.kind !== "text") return;
+            const key = fileDraftKey(opened);
+            const text = document.getElementById("editor").value;
+            if (text === openedText) storeDel(key);
+            else storeSet(key, { pid: PID, root, path: opened.path, sha256: opened.sha256, text, at: Date.now() }, "files-banner");
+        }
+        function rememberMemoDraft() {
+            if (memo.sha256 === null) return;
+            const text = document.getElementById("memo").value;
+            if (text === memo.text) storeDel(memoDraftKey());
+            else storeSet(memoDraftKey(), { pid: PID, key: memo.key, sha256: memo.sha256, text, at: Date.now() }, "memo-banner");
+        }
+        // 待ちの 300ms を飛ばして、いまの書きかけをすぐ控えに書く（離れる直前・評価2周目 低）
+        function flushDrafts() {
+            if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; rememberFileDraft(); }
+            if (memoTimer) { clearTimeout(memoTimer); memoTimer = null; rememberMemoDraft(); }
+        }
+        window.addEventListener("pagehide", flushDrafts);
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "hidden") flushDrafts();
+        });
+        // 戻る（bfcache）で戻ったら、離れる確かめをまた出す
+        window.addEventListener("pageshow", () => { leaving = false; });
+
+        // 一覧・会話へ移るときは、保存していない書き換えを確かめる（評価1周目 見た目 高2）
+        document.addEventListener("click", (ev) => {
+            const a = ev.target.closest("a[data-leave]");
+            if (!a) return;
+            flushDrafts();
+            if (!anyDirty()) return;
+            if (!confirm("保存していない書き換えがあります（この端末には控えが残ります）。このまま移りますか？")) ev.preventDefault();
+            else leaving = true;
+        });
+        // リンクで確かめた後は、ページを離れるときの確かめを重ねて出さない
+        let leaving = false;
+
+        // セッションが終わった: 消えない帯で事情を出し、書きかけを写せるようにする（評価1周目 見た目 中3）
+        function markGone() {
+            if (sessionGone) return;
+            sessionGone = true;
+            document.getElementById("gone-text").innerText =
+                "このセッションは終わったか、見つからなくなりました。保存はもうできません。" +
+                "書きかけは「全部コピー」で写してから、一覧で起こし直したセッションの「ファイル」から開き直してください（この端末には控えも残ります）。";
+            document.getElementById("gone-banner").style.display = "block";
+        }
+        async function copyAll() {
+            const parts = [];
+            if (opened && opened.kind === "text") parts.push(document.getElementById("editor").value);
+            const memoText = document.getElementById("memo").value;
+            if (memoDirty || (!parts.length && memoText)) parts.push(memoText);
+            const text = parts.join("\n\n----- メモ -----\n\n");
+            if (!text) { showToast("写す書きかけがありません。"); return; }
+            try {
+                await navigator.clipboard.writeText(text);
+                showToast("書きかけをクリップボードへ写しました。");
+                return;
+            } catch (e) { /* http の画面では使えないことがある＝下の形で写す */ }
+            const area = document.createElement("textarea");
+            area.value = text;
+            area.style.position = "fixed";
+            area.style.opacity = "0";
+            document.body.appendChild(area);
+            area.select();
+            let ok = false;
+            try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+            area.remove();
+            showToast(ok ? "書きかけをクリップボードへ写しました。" : "写せませんでした。欄を長押しして全部選び、コピーしてください。", 8000);
+        }
+
+        // --- タブ ---------------------------------------------------------------
+        function showTab(name) {
+            for (const t of ["files", "memo"]) {
+                document.getElementById(`tab-${t}`).classList.toggle("active", t === name);
+                document.getElementById(`pane-${t}`).classList.toggle("active", t === name);
+            }
+            try { localStorage.setItem("filesTab", name); } catch (e) { /* 覚えられなくても動く */ }
+            if (name === "memo" && memo.sha256 === null) loadMemo(false);
+        }
+
+        // --- 一覧 ---------------------------------------------------------------
+        function go(newRoot, path) {
+            if (fileDirty() && !confirm("保存していない書き換えがあります（この端末には控えが残ります）。このまま移りますか？")) {
+                // 根の選択を元に戻す
+                document.getElementById("root-select").value = root;
+                return;
+            }
+            root = newRoot;
+            curPath = path || "";
+            closeFile(true);
+            loadList();
+        }
+
+        async function loadList() {
+            hideBanner("files-banner");
+            const list = document.getElementById("list");
+            list.innerHTML = '<div class="note">読み込み中…</div>';
+            const { status, data } = await api(`/api/sessions/${PID}/files?${q({ root, path: curPath })}`);
+            if (!data.ok) {
+                list.innerHTML = "";
+                showBanner("files-banner", data.error || `読めませんでした（HTTP ${status}）`);
+                // ヘッダーの小さい字を「読み込み中…」のままにしない（評価1周目 見た目 L5）
+                const sub = document.getElementById("page-sub");
+                if (sub.innerText === "読み込み中…" || sessionGone) {
+                    sub.innerText = sessionGone
+                        ? "セッションが見つかりません。一覧から開き直してください"
+                        : "一覧を読めませんでした";
+                }
+                // 開けない場所（消えた・外を指す・根が変わった）なら最上位へ戻る道を出す
+                if (curPath || root) list.innerHTML = '<div class="note"><a href="#" onclick="go(\'\', \'\'); return false;">作業フォルダの最上位へ戻る</a></div>';
+                return;
+            }
+            root = data.root;
+            // 応答のパスは実体から作り直したもの（大小・根の中のリンク越し）。以後はそれで指す
+            curPath = data.path || "";
+            managed = data.managed;
+            sessionName = data.name || "";
+            document.getElementById("page-name").innerText = data.name || `PID ${PID}`;
+            const sub = document.getElementById("page-sub");
+            // 先頭を省いて見分けの付く後ろを残す（CSS の direction: rtl）。全体は title で読める
+            sub.innerHTML = `<bdi>${escapeHtml(data.cwd || "作業フォルダが分かりません")}</bdi>`;
+            sub.title = data.cwd || "";
+            document.title = `ファイル（${data.name || PID}）`;
+            const sel = document.getElementById("root-select");
+            if ((data.roots || []).length > 1 || (data.roots || []).some((r) => r.kind !== "cwd")) {
+                sel.style.display = "";
+                sel.innerHTML = data.roots.map((r) => `<option value="${escapeHtml(r.id)}"${r.id === root ? " selected" : ""}>${escapeHtml(r.label)}</option>`).join("");
+            } else {
+                sel.style.display = "none";
+            }
+            renderCrumbs(data);
+            const rows = [];
+            if (data.parent !== null && data.parent !== undefined) {
+                rows.push(`<div class="row dir" tabindex="0" data-up="1"><span class="kind">上へ</span><span class="nm">..</span></div>`);
+            }
+            for (const e of data.entries) {
+                const cls = ["row", e.type === "dir" ? "dir" : "", e.hidden ? "hidden" : "", e.link ? "link" : "", e.outside ? "outside" : ""].join(" ");
+                const ext = e.type === "file" && e.name.lastIndexOf(".") > 0 ? e.name.slice(e.name.lastIndexOf(".") + 1).toUpperCase().slice(0, 5) : "";
+                const kind = e.outside ? "外" : e.link ? "リンク" : e.type === "dir" ? "フォルダ" : e.type === "file" ? ext : "他";
+                // 追加の根でも通じる短い文（評価2周目 低）
+                const meta = e.outside
+                    ? "根の外・開けません"
+                    : [e.type === "file" ? fmtSize(e.size) : "", fmtTime(e.mtime)].filter(Boolean).join(" ・ ");
+                // キーボードでも選べるように（Tab で移り Enter で開く・評価2周目 低）
+                rows.push(`<div class="${cls}" tabindex="0" data-name="${escapeHtml(e.name)}" data-type="${e.type}" data-outside="${e.outside ? 1 : 0}">
+                    <span class="kind">${escapeHtml(kind)}</span><span class="nm">${escapeHtml(e.name)}${e.type === "dir" ? "/" : ""}</span><span class="meta">${escapeHtml(meta)}</span></div>`);
+            }
+            if (!data.entries.length) rows.push('<div class="note">空のフォルダです</div>');
+            if (data.omitted) rows.push(`<div class="note">ほか ${data.omitted} 件は出していません（1つのフォルダで ${data.limit} 件まで・フォルダが先の名前順）</div>`);
+            list.innerHTML = rows.join("");
+            list.scrollTop = 0;
+        }
+
+        function renderCrumbs(data) {
+            const parts = data.path ? data.path.split("/") : [];
+            const label = (data.roots || []).find((r) => r.id === root);
+            const out = [`<a data-path="">${escapeHtml(label ? label.label : "作業フォルダ")}</a>`];
+            parts.forEach((p, i) => {
+                out.push(` / <a data-path="${escapeHtml(parts.slice(0, i + 1).join("/"))}">${escapeHtml(p)}</a>`);
+            });
+            document.getElementById("crumbs").innerHTML = out.join("");
+        }
+        document.getElementById("crumbs").addEventListener("click", (ev) => {
+            const a = ev.target.closest("a[data-path]");
+            if (a) go(root, a.getAttribute("data-path"));
+        });
+        document.getElementById("list").addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" && ev.target.classList && ev.target.classList.contains("row")) {
+                ev.preventDefault();
+                ev.target.click();
+            }
+        });
+        document.getElementById("list").addEventListener("click", (ev) => {
+            const row = ev.target.closest(".row");
+            if (!row) return;
+            if (row.getAttribute("data-up")) {
+                go(root, curPath.split("/").slice(0, -1).join("/"));
+                return;
+            }
+            if (row.getAttribute("data-outside") === "1") {
+                showToast("開いている根の外を指すリンクなので開けません。");
+                return;
+            }
+            const name = row.getAttribute("data-name");
+            const path = curPath ? `${curPath}/${name}` : name;
+            if (row.getAttribute("data-type") === "dir") go(root, path);
+            else openFile(path, row);
+        });
+
+        // 名前を聞いて作る。同じ名前があれば実在の名前を出し、入れた名前のまま聞き直す（評価1周目 見た目 L9）
+        async function newItem(kind) {
+            const what = kind === "dir" ? "フォルダ" : "ファイル";
+            let name = "";
+            let note = "";
+            for (let tries = 0; tries < 5; tries++) {
+                const answer = prompt(`${note}新しい${what}の名前（いま開いているフォルダの中に作ります。同じ名前があれば作りません）`, name);
+                if (answer === null || !answer.trim()) return;
+                name = answer.trim();
+                const path = curPath ? `${curPath}/${name}` : name;
+                const { status, data } = await api(`/api/sessions/${PID}/files/create`, {
+                    method: "POST", body: JSON.stringify({ root, path, kind }),
+                });
+                if (data.ok) {
+                    showToast(`${what}「${name}」を作りました。`);
+                    await loadList();
+                    if (kind === "file") openFile(data.path);
+                    return;
+                }
+                if (data.code === "exists" || data.code === "bad_name" || data.code === "bad_path") {
+                    note = `${data.error}\n別の名前にしてください。\n\n`;
+                    continue;
+                }
+                showBanner("files-banner", data.error || `作れませんでした（HTTP ${status}）`);
+                return;
+            }
+        }
+
+        // --- ファイルを開く -------------------------------------------------------
+        // 開いている途中のパス（2回押しを止める・評価1周目 見た目 L4）
+        let openingPath = null;
+        async function openFile(path, row) {
+            if (openingPath !== null) return false;
+            openingPath = path;
+            const meta = row ? row.querySelector(".meta") : null;
+            const metaText = meta ? meta.innerText : "";
+            if (meta) meta.innerText = "開いています…";
+            let res;
+            try {
+                res = await api(`/api/sessions/${PID}/files/read?${q({ root, path })}`);
+            } finally {
+                openingPath = null;
+                if (meta) meta.innerText = metaText;
+            }
+            const { status, data } = res;
+            if (!data.ok) {
+                showBanner("files-banner", data.error || `開けませんでした（HTTP ${status}）`);
+                return false;
+            }
+            hideTheirs();
+            hideBanner("files-banner");
+            hideBanner("save-banner");
+            opened = data;
+            document.getElementById("list-view").style.display = "none";
+            document.getElementById("file-view").style.display = "flex";
+            document.getElementById("conflict-banner").style.display = "none";
+            const editor = document.getElementById("editor");
+            const viewer = document.getElementById("viewer");
+            const isText = data.kind === "text";
+            const isSvg = isText && /\.svg$/i.test(data.name);
+            editor.style.display = isText ? "" : "none";
+            viewer.style.display = isText ? "none" : "";
+            for (const [id, on] of [["btn-save", isText], ["btn-saveas", isText], ["btn-wrap", isText], ["btn-preview", isSvg]]) {
+                document.getElementById(id).style.display = on ? "" : "none";
+            }
+            // svg を絵で見ていた後でも、開き直したら文字の表示とボタンの字に戻す（評価1周目 見た目 L1）
+            document.getElementById("btn-preview").innerText = "絵で見る";
+            // 読み取り専用は保存を押せなくする（押すと 403 になるだけ・評価1周目 見た目 L2）
+            const saveBtn = document.getElementById("btn-save");
+            saveBtn.disabled = !!data.readonly;
+            saveBtn.title = data.readonly ? "読み取り専用のファイルなので保存できません（別名で保存はできます）" : "保存（Ctrl+S）";
+            syncWrapButton();
+            if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+            if (isText) {
+                openedText = data.text;
+                editor.value = data.text;
+                editor.scrollTop = 0;
+                offerFileDraft();
+            } else if (data.kind === "image") {
+                viewer.innerHTML = `<img alt="${escapeHtml(data.name)}" src="/api/sessions/${PID}/files/raw?${q({ root, path: data.path, t: data.mtime_ns })}">`;
+                // 出せなかった（消された・壊れた・セッションが終わった）ら、壊れた絵の印でなく理由の文にする（評価2周目 低）
+                viewer.querySelector("img").addEventListener("error", () => {
+                    viewer.innerHTML = '<div class="reason">画像を出せませんでした（開いた後に消されたか書き換えられた、中身が壊れている、またはセッションが終わった）。「読み直す」で開き直してください。</div>';
+                }, { once: true });
+            } else {
+                viewer.innerHTML = `<div class="reason">${escapeHtml(data.reason || "このファイルは開けません")}<br><span style="color:var(--muted-color);">大きさ ${escapeHtml(fmtSize(data.size))}・表示しません</span></div>`;
+            }
+            renderInfo();
+            return true;
+        }
+
+        // 前に保存しなかった書きかけがこの端末に残っていれば、戻すかを聞く
+        function offerFileDraft() {
+            const key = fileDraftKey(opened);
+            const draft = storeGet(key);
+            if (!draft || typeof draft.text !== "string" || draft.text === opened.text) {
+                if (draft) storeDel(key);
+                return;
+            }
+            const changed = draft.sha256 !== opened.sha256;
+            const msg = "保存していない書き換えが残っています（" + new Date(draft.at).toLocaleString() + "）。戻しますか？" +
+                (changed ? "\n\nファイルはその後にほかで書き換えられています。戻すと、保存のときに「開いた後に書き換えられた」となり、別名で保存を選べます。" : "") +
+                "\n\n［キャンセル］で控えを捨てます。";
+            if (confirm(msg)) {
+                document.getElementById("editor").value = draft.text;
+                // ほかで書き換えられていれば、控えを書いたときの版として扱う（保存は 409 になる＝上書きしない）
+                if (changed) opened = Object.assign({}, opened, { sha256: draft.sha256 });
+            } else {
+                storeDel(key);
+            }
+        }
+
+        function renderInfo() {
+            const d = opened;
+            if (!d) return;
+            // 「保存していません」の印は先頭に置き、省かれないようにする（評価3周目 中1）
+            const bits = [];
+            if (d.kind === "text" && fileDirty()) bits.push('<span class="dirty">● 保存していません</span>');
+            bits.push(escapeHtml(fmtSize(d.size)), escapeHtml(fmtTime(d.mtime)));
+            // 注意書きは省かずに折り返す別の行へ（スマホ幅で読めるように）
+            const notes = [];
+            if (d.kind === "text") {
+                bits.push(escapeHtml(ENC_LABELS[d.encoding] || d.encoding), escapeHtml(NL_LABELS[d.newline] || d.newline));
+                if (d.ascii_only && d.encoding !== "utf-8") notes.push(`<span class="muted">いまは英数字だけ（日本語を足すと ${escapeHtml(ENC_LABELS[d.encoding])} で保存します）</span>`);
+                if (d.newline_mixed) notes.push(`<span class="warn">改行が混ざっています（保存すると ${escapeHtml(NL_LABELS[d.newline])} にそろいます）</span>`);
+                if (d.readonly) notes.push('<span class="warn">読み取り専用（保存できません）</span>');
+            }
+            // パスは1行で先頭を省く（後ろのファイル名を残す）・大きさ等も1行（全体は title・評価2周目 M1）
+            const info = document.getElementById("file-info");
+            const line = bits.filter(Boolean).join(" ・ ");
+            info.innerHTML = `<span class="pathline" title="${escapeHtml(d.path)}"><bdi><b>${escapeHtml(d.path)}</b></bdi></span>` +
+                `<span class="bits">${line}</span>` +
+                (notes.length ? `<span class="notes">${notes.join(" ・ ")}</span>` : "");
+            info.querySelector(".bits").title = info.querySelector(".bits").innerText;
+        }
+        document.getElementById("editor").addEventListener("input", () => {
+            // 毎打鍵で全体を比べないよう、少し間をおいて印と控えを直す
+            clearTimeout(draftTimer);
+            draftTimer = setTimeout(() => { draftTimer = null; renderInfo(); rememberFileDraft(); }, 300);
+        });
+
+        function closeFile(silent) {
+            if (!silent && fileDirty() && !confirm("保存していない書き換えがあります。捨てて一覧へ戻りますか？")) return;
+            if (silent) {
+                // 黙って閉じる（ほかへ移る）ときは、いまの書きかけを控えに残す
+                flushDrafts();
+            } else {
+                // 捨てると決めた: 待っている控えの書き込みを止めてから消す（消した控えがよみがえらない）
+                clearTimeout(draftTimer);
+                draftTimer = null;
+                if (opened) storeDel(fileDraftKey(opened));
+            }
+            opened = null;
+            openedText = "";
+            if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+            hideBanner("save-banner");
+            hideTheirs();
+            document.getElementById("file-view").style.display = "none";
+            document.getElementById("list-view").style.display = "flex";
+        }
+
+        async function reloadFile() {
+            if (!opened) return;
+            // 衝突の帯から押したときも確かめる（1回の押しで書き換えが消えないように・評価3周目 中2）
+            if (fileDirty() && !confirm("保存していない書き換えがあります。自分の書き換えを捨てて今の版を開きますか？")) return;
+            clearTimeout(draftTimer);
+            draftTimer = null;
+            storeDel(fileDraftKey(opened));
+            await openFile(opened.path);
+        }
+
+        // 折り返しの今の状態をボタンに出す（評価1周目 見た目 L3）。指の端末では折り返しを既定にする
+        function syncWrapButton() {
+            const on = document.getElementById("editor").classList.contains("wrap");
+            const btn = document.getElementById("btn-wrap");
+            btn.setAttribute("aria-pressed", on ? "true" : "false");
+            btn.innerText = on ? "折り返し：入" : "折り返し：切";
+        }
+        function toggleWrap() {
+            document.getElementById("editor").classList.toggle("wrap");
+            syncWrapButton();
+        }
+        if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) {
+            document.getElementById("editor").classList.add("wrap");
+        }
+        syncWrapButton();
+
+        // 衝突のとき、相手の版（いまのファイル）を読み取り専用で見る（評価1周目 見た目 L11）
+        async function viewTheirs() {
+            if (!opened) return;
+            const { status, data } = await api(`/api/sessions/${PID}/files/read?${q({ root, path: opened.path })}`);
+            const box = document.getElementById("theirs");
+            if (!data.ok) {
+                showBanner("save-banner", data.error || `相手の版を読めませんでした（HTTP ${status}）`);
+                document.getElementById("save-banner-acts").innerHTML = "";
+                return;
+            }
+            // 相手の版を出すときは衝突の帯をたたみ、編集欄が見えるようにする（評価3周目 低）
+            const banner = document.getElementById("conflict-banner");
+            if (!banner.classList.contains("folded")) foldConflict();
+            document.getElementById("theirs-info").innerText =
+                `いまのファイル（${fmtTime(data.mtime)}・${fmtSize(data.size)}）。読み取り専用です。自分の書き換えは下の欄にそのまま残っています。`;
+            document.getElementById("theirs-text").textContent =
+                data.kind === "text" ? data.text : (data.reason || "文字のファイルではなくなりました");
+            box.style.display = "flex";
+        }
+        function hideTheirs() {
+            document.getElementById("theirs").style.display = "none";
+        }
+
+        // svg は文字のファイルとして開き、絵はこの画面の中で作った blob を img で出す（スクリプトは動かない）
+        function previewSvg() {
+            const editor = document.getElementById("editor");
+            const viewer = document.getElementById("viewer");
+            const btn = document.getElementById("btn-preview");
+            if (viewer.style.display === "none") {
+                if (previewUrl) URL.revokeObjectURL(previewUrl);
+                previewUrl = URL.createObjectURL(new Blob([editor.value], { type: "image/svg+xml" }));
+                viewer.innerHTML = `<img alt="svg" src="${previewUrl}">`;
+                viewer.style.display = "";
+                editor.style.display = "none";
+                btn.innerText = "文字で見る";
+            } else {
+                viewer.style.display = "none";
+                editor.style.display = "";
+                btn.innerText = "絵で見る";
+            }
+        }
+
+        // 衝突の帯を出す。gone（消された）なら読み直す・相手の版は無いので別名で保存だけ（評価2周目 M4）
+        function showConflict(code) {
+            const gone = code === "gone";
+            document.getElementById("conflict-text").innerText = gone
+                ? "開いた後にファイルが消されたか、名前が変わりました。"
+                : "開いた後にファイルが書き換えられました（上書きしていません）。";
+            document.getElementById("conflict-help").innerText = gone
+                ? "別名で保存＝自分の版を新しいファイルとして残す。"
+                : "読み直す＝自分の書き換えを捨てて今の版を開く・別名で保存＝自分の版を新しいファイルに残す・相手の版＝今の版を読み取り専用で並べて見る。";
+            document.getElementById("conflict-reload").style.display = gone ? "none" : "";
+            document.getElementById("conflict-theirs").style.display = gone ? "none" : "";
+            const banner = document.getElementById("conflict-banner");
+            banner.classList.remove("folded");
+            document.getElementById("conflict-fold").innerText = "たたむ";
+            banner.style.display = "block";
+            if (gone) hideTheirs();
+        }
+        function foldConflict() {
+            const banner = document.getElementById("conflict-banner");
+            const folded = banner.classList.toggle("folded");
+            document.getElementById("conflict-fold").innerText = folded ? "広げる" : "たたむ";
+        }
+
+        // その行へ移る（書けない字の行・評価1周目 見た目 中2）
+        function jumpToLine(line) {
+            const editor = document.getElementById("editor");
+            const lines = editor.value.split("\n");
+            let pos = 0;
+            for (let i = 0; i < Math.min(line - 1, lines.length); i++) pos += lines[i].length + 1;
+            const end = pos + (lines[line - 1] || "").length;
+            editor.focus();
+            editor.setSelectionRange(pos, end);
+            if (editor.classList.contains("wrap")) {
+                // 折り返しでは行の高さから位置を出せないので、選んだ所へブラウザに寄せさせる（評価2周目 低）
+                editor.blur();
+                editor.focus();
+            } else {
+                const lh = parseFloat(getComputedStyle(editor).lineHeight) || 20;
+                editor.scrollTop = Math.max(0, (line - 3) * lh);
+            }
+        }
+
+        async function saveFile() {
+            if (!opened || opened.kind !== "text" || savingFile) return;
+            savingFile = true;
+            const btn = document.getElementById("btn-save");
+            btn.disabled = true;
+            btn.innerText = "保存中…";
+            // 送った文を持つ（応答を待つ間に打った分を消さない・評価1周目 見た目 高1）
+            const sent = document.getElementById("editor").value;
+            const path = opened.path;
+            try {
+                const { status, data } = await api(`/api/sessions/${PID}/files/save`, {
+                    method: "POST", body: JSON.stringify({ root, path, text: sent, sha256: opened.sha256 }),
+                });
+                if (!opened || opened.path !== path) return;
+                if (data.ok) {
+                    // 欄は書き換えず、開いたときの文（比べる相手）だけを送った文にする
+                    opened = data;
+                    openedText = sent;
+                    hideBanner("save-banner");
+                    document.getElementById("conflict-banner").style.display = "none";
+                    rememberFileDraft();
+                    renderInfo();
+                    showToast(data.unchanged ? "変わっていないので書きませんでした。" : "保存しました（前の版はアプリの控えに残しました）。");
+                    return;
+                }
+                if (status === 409 && (data.code === "conflict" || data.code === "gone")) {
+                    showConflict(data.code);
+                    return;
+                }
+                showBanner("save-banner", data.error || `保存できませんでした（HTTP ${status}）`);
+                const acts = document.getElementById("save-banner-acts");
+                acts.innerHTML = "";
+                if (data.code === "encode_failed" && data.line) {
+                    const b = document.createElement("button");
+                    b.className = "util-btn";
+                    b.innerText = `${data.line} 行目へ移る`;
+                    b.onclick = () => jumpToLine(data.line);
+                    acts.appendChild(b);
+                }
+            } finally {
+                savingFile = false;
+                btn.disabled = !!(opened && opened.readonly);
+                btn.innerText = "保存";
+            }
+        }
+
+        function suggestName(name) {
+            const d = new Date();
+            const p = (v) => String(v).padStart(2, "0");
+            const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+            const dot = name.lastIndexOf(".");
+            return dot > 0 ? `${name.slice(0, dot)}.mine-${stamp}${name.slice(dot)}` : `${name}.mine-${stamp}`;
+        }
+
+        async function saveAs() {
+            if (!opened || opened.kind !== "text" || savingFile) return;
+            const folder = opened.path.split("/").slice(0, -1).join("/");
+            const oldKey = fileDraftKey(opened);
+            let name = suggestName(opened.name);
+            let note = "";
+            for (let tries = 0; tries < 5; tries++) {
+                const answer = prompt(`${note}別名で保存（同じフォルダに新しく作ります。同じ名前があれば作りません）`, name);
+                if (answer === null || !answer.trim()) return;
+                name = answer.trim();
+                const path = folder ? `${folder}/${name}` : name;
+                savingFile = true;
+                let res;
+                try {
+                    res = await api(`/api/sessions/${PID}/files/create`, {
+                        method: "POST",
+                        body: JSON.stringify({
+                            root, path, kind: "file", text: document.getElementById("editor").value,
+                            // 開いたときと同じ文字コード・改行で書く
+                            encoding: opened.encoding, newline: opened.newline,
+                        }),
+                    });
+                } finally {
+                    savingFile = false;
+                }
+                const { status, data } = res;
+                if (data.ok) {
+                    storeDel(oldKey);
+                    showToast(`「${name}」として保存しました。`);
+                    curPath = folder;
+                    await openFile(data.path);
+                    return;
+                }
+                if (data.code === "exists" || data.code === "bad_name" || data.code === "bad_path") {
+                    note = `${data.error}\n別の名前にしてください。\n\n`;
+                    continue;
+                }
+                showBanner("save-banner", data.error || `保存できませんでした（HTTP ${status}）`);
+                document.getElementById("save-banner-acts").innerHTML = "";
+                return;
+            }
+        }
+
+        // --- メモ ---------------------------------------------------------------
+        function renderMemoInfo() {
+            const parts = [];
+            parts.push(memo.updated_at ? `最後の保存 ${escapeHtml(memo.updated_at.replace("T", " ").slice(0, 16))}` : "まだ保存していません");
+            // 絵文字などのサロゲート対を2字と数えない（評価1周目 見た目 L13）
+            parts.push(`${[...document.getElementById("memo").value].length} 字`);
+            if (memoDirty) parts.push('<span class="dirty">● 保存していません</span>');
+            parts.push(`<span>作業場 ${escapeHtml(memo.key || "")}</span>`);
+            document.getElementById("memo-info").innerHTML = parts.join(" ・ ");
+        }
+
+        // 読み込みは同時に1本だけ（タブの切り替えと最初の読み込みが重ならない・評価2周目 M3）
+        let memoLoading = null;
+        function loadMemo(ask, discard) {
+            if (memoLoading) return memoLoading;
+            if (ask && !discard && memoDirty && !confirm("保存していないメモの書き換えがあります。捨てて読み直しますか？")) return Promise.resolve();
+            memoLoading = loadMemoNow(ask).finally(() => { memoLoading = null; });
+            return memoLoading;
+        }
+        async function loadMemoNow(ask) {
+            const { status, data } = await api(`/api/sessions/${PID}/notes`);
+            if (!data.ok) {
+                document.getElementById("memo-info").innerText = data.error || `読めませんでした（HTTP ${status}）`;
+                return;
+            }
+            const area = document.getElementById("memo");
+            // 頼まれていない読み込み（ask=false）で、読み込みの間に打った書きかけがあれば欄は書き換えない
+            const keepTyped = !ask && area.value !== (memo.text || "") && area.value !== data.text;
+            memo = data;
+            managed = data.managed;
+            sessionName = data.name || sessionName;
+            document.getElementById("memo-conflict").style.display = "none";
+            hideBanner("memo-banner");
+            if (data.recovered) {
+                showBanner("memo-banner", "メモのファイルが壊れていたので、置き場の中で脇へ移し（消していません）、空のメモから始めました。");
+            }
+            if (keepTyped) {
+                memoDirty = area.value !== memo.text;
+                rememberMemoDraft();
+                renderMemoInfo();
+                return;
+            }
+            area.value = data.text;
+            memoDirty = false;
+            if (ask) {
+                storeDel(memoDraftKey());
+            } else {
+                // この端末に保存しなかった書きかけが残っていれば、戻すかを聞く
+                const draft = storeGet(memoDraftKey());
+                if (draft && typeof draft.text === "string" && draft.text !== data.text) {
+                    const changed = draft.sha256 !== data.sha256;
+                    if (confirm("保存していないメモの書き換えが残っています（" + new Date(draft.at).toLocaleString() + "）。戻しますか？" +
+                        (changed ? "\n\nメモはその後にほかの画面で保存されています。戻すと、保存のときに食い違いとして知らせます。" : "") +
+                        "\n\n［キャンセル］で控えを捨てます。")) {
+                        area.value = draft.text;
+                        if (changed) memo = Object.assign({}, memo, { sha256: draft.sha256 });
+                        memoDirty = area.value !== memo.text;
+                    } else {
+                        storeDel(memoDraftKey());
+                    }
+                } else if (draft) {
+                    storeDel(memoDraftKey());
+                }
+            }
+            renderMemoInfo();
+        }
+        document.getElementById("memo").addEventListener("input", () => {
+            memoDirty = document.getElementById("memo").value !== memo.text;
+            clearTimeout(memoTimer);
+            memoTimer = setTimeout(() => { memoTimer = null; renderMemoInfo(); rememberMemoDraft(); }, 300);
+        });
+
+        async function saveMemo(sha) {
+            if (memo.sha256 === null || savingMemo) return;
+            savingMemo = true;
+            const btn = document.getElementById("memo-save");
+            btn.disabled = true;
+            btn.innerText = "保存中…";
+            const sent = document.getElementById("memo").value;
+            try {
+                const { status, data } = await api(`/api/sessions/${PID}/notes`, {
+                    method: "POST", body: JSON.stringify({ text: sent, sha256: sha || memo.sha256 }),
+                });
+                if (data.ok) {
+                    // 欄は書き換えない（応答を待つ間に打った分を消さない）。比べる相手だけ送った文にする
+                    memo = Object.assign(memo, data, { text: sent.replace(/\r\n?/g, "\n") });
+                    memoDirty = document.getElementById("memo").value !== memo.text;
+                    document.getElementById("memo-conflict").style.display = "none";
+                    hideBanner("memo-banner");
+                    rememberMemoDraft();
+                    renderMemoInfo();
+                    showToast(data.unchanged ? "変わっていないので書きませんでした。" : "メモを保存しました。");
+                    return;
+                }
+                if (status === 409 && data.code === "conflict") {
+                    memo.conflictSha = data.current && data.current.sha256;
+                    document.getElementById("memo-conflict-text").innerText = data.error;
+                    document.getElementById("memo-conflict").style.display = "block";
+                    return;
+                }
+                showBanner("memo-banner", data.error || `保存できませんでした（HTTP ${status}）`);
+            } finally {
+                savingMemo = false;
+                btn.disabled = false;
+                btn.innerText = "保存";
+            }
+        }
+
+        function overwriteMemo() {
+            if (!memo.conflictSha) return;
+            if (!confirm("別の画面で保存されたメモを、この画面の内容で上書きします。よろしいですか？")) return;
+            saveMemo(memo.conflictSha);
+        }
+
+        // 送信口の断りを、この画面で分かる文にする（送信口の本体の文は変えない・評価1周目 見た目 中5）
+        function sendErrorText(status, data) {
+            if (data.code === "busy") {
+                return String(data.error || "").includes("別の送信")
+                    ? "ほかの送信が進んでいる途中です。少し待ってから、もう一度「子へ送る」を押してください。"
+                    : "このセッションはいま作業中なので送りませんでした。作業が終わってから、もう一度「子へ送る」を押してください（会話の画面なら、終わったら送る形で積めます）。";
+            }
+            if (data.code === "draft_present") {
+                return "相手の入力欄に書きかけの文があるため送りませんでした（消すと人の書きかけが失われます）。PC か会話の画面で入力欄を空にしてから送り直してください。";
+            }
+            if (data.code === "not_managed") {
+                return "このアプリが起こしていないセッションなので送れませんでした。";
+            }
+            return data.error || `送れませんでした（HTTP ${status}）`;
+        }
+
+        // 「子へ送る」を押す直前までメモ欄にフォーカスがあったか。外したつもりの古い選択を
+        // 「選んだ部分」として送らないため、押した瞬間に欄にいたときだけ選択を使う（評価1周目 見た目 L12）
+        let memoFocusedAtPress = false;
+        const memoSendBtn = document.getElementById("memo-send");
+        for (const type of ["pointerdown", "mousedown", "touchstart"]) {
+            memoSendBtn.addEventListener(type, () => {
+                memoFocusedAtPress = document.activeElement === document.getElementById("memo");
+            }, { passive: true });
+        }
+        memoSendBtn.addEventListener("keydown", () => { memoFocusedAtPress = false; });
+
+        async function sendMemo() {
+            const area = document.getElementById("memo");
+            const useSelection = memoFocusedAtPress;
+            memoFocusedAtPress = false;
+            const selected = useSelection && area.selectionStart !== area.selectionEnd
+                ? area.value.slice(area.selectionStart, area.selectionEnd) : "";
+            const text = (selected || area.value).trim();
+            const part = selected ? "選んだ部分" : "メモ全体";
+            if (!text) {
+                showToast("送る文がありません。");
+                return;
+            }
+            // 送信口は「/」「!」「#」で始まる文を受けない（会話の画面と同じ）
+            if (/^[\/!#]/.test(text)) {
+                showBanner("memo-banner", "「/」「!」「#」で始まる文は送れません（コマンドとして扱われるため）。先頭を書き換えてください。");
+                return;
+            }
+            const chars = [...text];
+            const head = chars.length > 80 ? `${chars.slice(0, 80).join("")}…` : text;
+            if (!confirm(`${part}（${chars.length} 字）を「${sessionName || "PID " + PID}」へ送ります。\n\n${head}`)) return;
+            const body = { text, keep_newlines: true };
+            if (!managed) {
+                if (!confirm("このアプリが起こしていないセッションです（PC で人が使っているかもしれません）。送りますか？")) return;
+                body.allow_unmanaged = true;
+            }
+            const btn = document.getElementById("memo-send");
+            btn.disabled = true;
+            btn.innerText = "送信中…";
+            const { status, data } = await api(`/api/sessions/${PID}/send`, { method: "POST", body: JSON.stringify(body) });
+            btn.disabled = false;
+            btn.innerText = "子へ送る";
+            if (data.ok) {
+                hideBanner("memo-banner");
+                showToast(data.result && data.result.newlines_collapsed
+                    ? "送りました（打鍵で送ったため、改行は空白にして1行にしました）。"
+                    : "送りました。会話の画面で確かめられます。", 6000);
+                return;
+            }
+            showBanner("memo-banner", sendErrorText(status, data));
+        }
+
+        // --- 共通 ---------------------------------------------------------------
+        document.addEventListener("keydown", (ev) => {
+            if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+                ev.preventDefault();
+                if (document.getElementById("pane-memo").classList.contains("active")) saveMemo();
+                else if (opened && opened.kind === "text") {
+                    // 読み取り専用は送らずに知らせる（押しても 403 になるだけ・評価2周目 低）
+                    if (opened.readonly) showToast("読み取り専用のファイルなので保存できません（「別名で保存」なら残せます）。", 6000);
+                    else saveFile();
+                }
+            }
+        });
+        window.addEventListener("beforeunload", (ev) => {
+            if (anyDirty() && !leaving) {
+                ev.preventDefault();
+                ev.returnValue = "";
+            }
+        });
+
+        let firstTab = "files";
+        try { if (localStorage.getItem("filesTab") === "memo") firstTab = "memo"; } catch (e) { /* 既定のまま */ }
+        sweepDrafts();
+        showTab(firstTab);
+        loadList();
+        if (firstTab !== "memo") loadMemo(false);
+    </script>
+</body>
+</html>

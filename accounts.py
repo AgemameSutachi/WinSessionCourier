@@ -34,46 +34,19 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+import app_state
+import claude_env
 
-def real_user_dir():
-    """本家のユーザーのフォルダ（Windows の既知フォルダ Profile。HOME / USERPROFILE を見ない）。
-
-    本家でないアカウントの子は HOME / USERPROFILE がそのアカウントの home を指すので、
-    そこから session_manager を読む道具が expanduser("~") で本家を決めると、置き場を取り違える
-    （2026-10-28 に本家でないアカウントの子から試して実測）。取れなければ expanduser に戻す。
-    """
-    if os.name == "nt":
-        try:
-            import ctypes
-            import uuid
-
-            folder_id = uuid.UUID(
-                "{5E6C858F-0E22-4760-9AFE-EA3317B67173}"
-            )  # FOLDERID_Profile
-            guid = (ctypes.c_ubyte * 16).from_buffer_copy(folder_id.bytes_le)
-            path = ctypes.c_wchar_p()
-            shell32 = ctypes.windll.shell32
-            if (
-                shell32.SHGetKnownFolderPath(
-                    ctypes.byref(guid), 0, None, ctypes.byref(path)
-                )
-                == 0
-            ):
-                try:
-                    if path.value:
-                        return path.value
-                finally:
-                    ctypes.windll.ole32.CoTaskMemFree(path)
-        except (OSError, AttributeError, ValueError):
-            pass
-    return os.path.expanduser("~")
+# 本家のユーザーのフォルダの求め方は app_state が正本（循環を避けるためそちらに置いた）
+real_user_dir = app_state.real_user_dir
 
 
 USER_DIR = real_user_dir()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(BASE_DIR, "config", "settings.json")
-STATE_PATH = os.path.join(USER_DIR, ".claude-web-app", "account_assignments.json")
+# 置き場は app_state が決める（試しは一時フォルダ・本番は ~/.claude-web-app）
+STATE_PATH = os.path.join(app_state.STATE_DIR, "account_assignments.json")
 
 # 起動の env に足してよいキー（起動役も同じ並びで照らす）
 ENV_KEYS = ("CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE")
@@ -145,7 +118,67 @@ def settings():
         "mirror_account": data.get("mirror_account") or "",
         "five_hour_max_pct": data.get("five_hour_max_pct"),
         "unassigned_account": str(data.get("unassigned_account") or "").strip().lower(),
+        # claude の使い方（方式）の既定。アカウントの定義の provider が優先（claude_env.PROVIDERS）
+        "claude_provider": data.get("claude_provider"),
+        # CLAUDE で始まっても子へ残す変数の名前（claude_env.sanitize）
+        "env_passthrough": data.get("env_passthrough"),
+        # 新しく起こすときの claude.ai のリンク: inherit（何も付けない）/ on / off
+        "remote_control": data.get("remote_control"),
     }
+
+
+# 設定 remote_control の値
+REMOTE_CONTROL_MODES = ("inherit", "on", "off")
+DEFAULT_REMOTE_CONTROL = "inherit"
+
+
+def global_provider_error(data=None):
+    """全体の claude_provider が使えなければ理由の文（書いていない・使えるなら None）。"""
+    value = (settings() if data is None else data).get("claude_provider")
+    if value in (None, ""):
+        return None
+    return claude_env.provider_error(value)
+
+
+def remote_control_mode(data=None):
+    """設定 remote_control（使えない値は inherit として扱い、ログに一言残す）。"""
+    value = (settings() if data is None else data).get("remote_control")
+    if value in (None, ""):
+        return DEFAULT_REMOTE_CONTROL
+    mode = str(value).strip().lower()
+    if mode in REMOTE_CONTROL_MODES:
+        return mode
+    _warn_policy("remote_control", value, DEFAULT_REMOTE_CONTROL)
+    return DEFAULT_REMOTE_CONTROL
+
+
+def startup_errors(data):
+    """起動を止める設定の誤り（全体の方式・env_passthrough・remote_control）の文の並び。
+
+    アカウントごとの誤り（provider・env）は起動を止めず、そのアカウントを使えないものにする（account_warnings）。
+    """
+    errors = []
+    for error in (
+        global_provider_error(data),
+        claude_env.passthrough_error(data.get("env_passthrough")),
+    ):
+        if error:
+            errors.append(error)
+    value = data.get("remote_control")
+    if (
+        value not in (None, "")
+        and str(value).strip().lower() not in REMOTE_CONTROL_MODES
+    ):
+        errors.append(
+            f"remote_control の {value!r} は使えません"
+            f"（{'・'.join(REMOTE_CONTROL_MODES)} のどれかを書いてください）"
+        )
+    return errors
+
+
+def account_warnings():
+    """使えないアカウントの定義の (名前, 理由) の並び（起動時の表示用）。"""
+    return [(a["name"], a["error"]) for a in definitions() if a["error"]]
 
 
 def definitions():
@@ -158,7 +191,10 @@ def definitions():
 
     各要素: name / label / main（本家か）/ config_dir / home / limits_url / statusline_dir / error
     """
-    raw = settings()["accounts"]
+    conf = settings()
+    raw = conf["accounts"]
+    global_provider = claude_env.normalize_provider(conf["claude_provider"])
+    global_error = global_provider_error(conf)
     if not isinstance(raw, list) or not raw:
         raw = DEFAULT_ACCOUNTS
     entries = []
@@ -193,6 +229,11 @@ def definitions():
             "five_hour_capacity": entry.get("five_hour_capacity"),
             "five_hour_unlimited": entry.get("five_hour_unlimited"),
             "five_hour_max_pct": entry.get("five_hour_max_pct"),
+            # 方式（書かなければ全体の claude_provider、それも無ければ subscription）と、子へ足す環境変数
+            "provider": claude_env.normalize_provider(entry.get("provider"))
+            or global_provider
+            or claude_env.DEFAULT_PROVIDER,
+            "env": entry.get("env") if isinstance(entry.get("env"), dict) else {},
             "error": None,
         }
         if account["main"]:
@@ -213,6 +254,8 @@ def definitions():
             )
         else:
             account["error"] = _check_extra(account)
+        if not account["error"]:
+            account["error"] = _check_provider(entry, global_error)
         if account["error"]:
             # 足す既定の本家と同じ名前のときも、どちらが使えないかを選択肢で見分けられるように
             account["label"] += "（設定の誤り）"
@@ -231,7 +274,9 @@ def definitions():
                 five_hour_capacity=None,
                 five_hour_unlimited=None,
                 five_hour_max_pct=None,
-                error=None,
+                provider=global_provider or claude_env.DEFAULT_PROVIDER,
+                env={},
+                error=global_error,
             ),
         )
     result.sort(key=lambda a: not a["main"])
@@ -251,8 +296,49 @@ def _check_extra(account):
     return None
 
 
+def _check_provider(entry, global_error):
+    """アカウントの方式と env を確かめる。使えなければ理由（使えれば None）。値は文面に出さない。"""
+    if entry.get("provider") not in (None, ""):
+        error = claude_env.provider_error(entry.get("provider"), "provider")
+        if error:
+            return error
+    elif global_error:
+        return global_error
+    return claude_env.account_env_error(entry.get("env"))
+
+
 def main_account():
     return definitions()[0]
+
+
+def provider_of(account):
+    """アカウントの方式（定義が None なら本家の方式）。"""
+    account = account if account is not None else main_account()
+    return account.get("provider") or claude_env.DEFAULT_PROVIDER
+
+
+def features(account):
+    """そのアカウントで使える本アプリの機能（claude_env.FEATURES の名前 → 真偽）。"""
+    return claude_env.features_of(provider_of(account))
+
+
+def feature_enabled(name, feature):
+    """アカウントの名前（空は本家）で、その機能を使えるか。設定に無い名前は今までどおり使える扱い。"""
+    account = get(name) if name else main_account()
+    if account is None:
+        return True
+    return bool(features(account).get(feature, True))
+
+
+def provider_view(account):
+    """画面・API に出す方式の形（環境変数は名前だけ。値は出さない）。"""
+    provider = provider_of(account)
+    return {
+        "provider": provider,
+        "provider_label": claude_env.PROVIDER_LABELS.get(provider, provider),
+        "features": features(account),
+        "env_keys": sorted((account or {}).get("env") or {}),
+    }
 
 
 def get(name):
@@ -290,14 +376,23 @@ def claude_json(account):
 
 
 def apply_env(env, account):
-    """起動の env（CLAUDE* を落とした後のもの）の写しに、そのアカウントの置き場を載せる。
+    """起動の env（CLAUDE* を落とした後のもの）の写しに、そのアカウントの置き場と方式の変数を載せる。
 
     本家なら、HOME / USERPROFILE がほかのアカウントの home を指していたとき（親が継いでいた）だけ
-    本家のユーザーのフォルダへ戻す。
+    本家のユーザーのフォルダへ戻す。方式の変数は extra_env（値が None の名前は落とす）。
     """
     out = dict(env)
     out.update(env_overrides(account, env))
-    return out
+    return claude_env.apply_overrides(out, extra_env(account))
+
+
+def extra_env(account):
+    """そのアカウントで子の env に足す・落とす方式の変数（名前 → 値。None は落とす）。
+
+    アカウントの env（秘密の値を含みうる。表示・記録には出さない）と、方式の旗（bedrock・vertex）。
+    サブスクリプションの方式では、親から継いだ方式の旗を落とす（以前の CLAUDE* を全部落とす形と同じ結果）。
+    """
+    return claude_env.provider_overrides(provider_of(account), account.get("env"))
 
 
 def env_overrides(account, env=None):
@@ -1133,6 +1228,17 @@ def usage(account, now=None):
         return cached[1]
     if account["error"]:
         result = _both_unknown("このアカウントの設定に誤りがあります", account["error"])
+    elif not features(account)["usage_pct"]:
+        # API キー・Bedrock・Vertex には5時間枠・週の枠が無い（読みに行かない）
+        label = claude_env.PROVIDER_LABELS.get(
+            provider_of(account), provider_of(account)
+        )
+        result = _both_unknown(
+            f"この方式（{label}）には枠がありません",
+            f"provider {provider_of(account)} はサブスクリプションでないので使用%を読まない",
+        )
+        for window in WINDOWS:
+            result[window]["not_applicable"] = True
     elif account["limits_url"]:
         result = _from_limits_url(account["limits_url"])
     elif account["statusline_dir"]:
@@ -1345,8 +1451,39 @@ def default_choice(usages):
     Returns:
         (name, reason)
     """
-    accounts = [a for a in definitions() if not a["error"]]
+    usable = [a for a in definitions() if not a["error"]]
     main = main_account()
+    # 使用%で比べられるのはサブスクリプションの方式だけ。ほかの方式（API キー等）は使った分だけ費用がかかるので、
+    # 自動では選ばない（割り当ての無い作業場の既定 unassigned_account に書いたときだけ選ぶ）
+    metered = [a for a in usable if not features(a)["usage_pct"]]
+    accounts = [a for a in usable if features(a)["usage_pct"]]
+    if metered:
+        preferred = None
+        if settings()["unassigned_account"]:
+            try:
+                preferred = unassigned_account()
+            except AccountError:
+                preferred = None
+        if preferred is not None and preferred["name"] in {a["name"] for a in metered}:
+            return (
+                preferred["name"],
+                f"割り当ての無い作業場の既定（unassigned_account）なので{preferred['label']}にしています",
+            )
+        if not accounts:
+            return (
+                main["name"],
+                "使用%で比べられるアカウントが無いので既定のアカウントにしています",
+            )
+        if len(accounts) < 2:
+            only = accounts[0]
+            return (
+                only["name"],
+                f"使用%で比べられるのが{only['label']}だけです（"
+                f"{'・'.join(a['label'] for a in metered)}は使った分だけ費用がかかる方式なので自動では選びません）",
+            )
+        if main["name"] not in {a["name"] for a in accounts}:
+            # 本家が比べられない方式なら、以下の「本家に倒す」所は比べられる先頭のアカウントへ倒す
+            main = accounts[0]
     if len(accounts) < 2:
         return main["name"], "選べるアカウントが1つだけです"
     blocked = {}

@@ -212,31 +212,290 @@ def resolve_unique_name(parent_projects_dir, base_name):
     return candidate
 
 
-# --- ollama によるプロジェクト名の自動生成 ----------------------------------
+# --- プロジェクト名の自動生成（claude / ollama） ------------------------------
+
+# 名前づけの方式（設定 naming_backend）。既定は claude（ollama の無い機械でもそのまま名前がつく。
+# 2026-11-15 利用者「デフォルトではclaudeのモデル使うようにして欲しい／host_pcの環境ではollamaのまま」）
+NAMING_BACKENDS = ("claude", "ollama", "off")
+DEFAULT_NAMING_BACKEND = "claude"
+# claude で名前をつけるときのモデル（設定 naming_claude_model）と待ち時間（設定 naming_timeout_sec・秒）
+DEFAULT_NAMING_CLAUDE_MODEL = "haiku"
+DEFAULT_NAMING_TIMEOUT_SEC = 60
+# 画面の窓を出さない（Windows のみ有効）
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def generate_project_name(chat_text, settings=None):
-    """利用者が最初に書いた指示文を ollama へ渡し、プロジェクト名を自動生成する。
+def naming_backend_error(value):
+    """設定 naming_backend が使えなければ理由の文（使えれば None）。
 
-    ollama が停止している、モデルが未取得であるなどの理由で失敗した場合は
-    例外を送出せず、日時ベースのフォールバック名を返して処理を継続させる。
+    文字列1つ（claude / ollama / off）か、順番つきの並び（例 ["claude", "ollama"]＝claude で名前をつけ、
+    駄目なら ollama）。並びには off・重複・知らない値を入れられない（空の並びも不可）。
+    大文字小文字・前後の空白は問わない（ほかの設定と同じ）。
+    """
+    value = _normalize_backend(value)
+    if isinstance(value, str):
+        if value in NAMING_BACKENDS:
+            return None
+        return (
+            f"naming_backend の {value!r} は使えません"
+            f"（{'・'.join(NAMING_BACKENDS)} のどれか、または [\"claude\", \"ollama\"] のような並び）"
+        )
+    if isinstance(value, list):
+        if not value:
+            return 'naming_backend の並びが空です（例 ["claude", "ollama"]）'
+        usable = tuple(b for b in NAMING_BACKENDS if b != "off")
+        for item in value:
+            if item == "off":
+                return 'naming_backend の並びに off は入れられません（名前をつけないなら "off" だけを書く）'
+            if item not in usable:
+                return f"naming_backend の並びの {item!r} は使えません（{'・'.join(usable)} だけ）"
+        if len(set(value)) != len(value):
+            return f"naming_backend の並びに同じ方式が2回あります: {value!r}"
+        return None
+    return (
+        f"naming_backend の {value!r} は使えません"
+        '（文字列か ["claude", "ollama"] のような並びで書く）'
+    )
+
+
+def _normalize_backend(value):
+    """naming_backend の書き方をそろえる（文字列は小文字・前後の空白を外す。並びは要素ごと）。"""
+    if isinstance(value, str):
+        return value.strip().lower()
+    if isinstance(value, list):
+        return [v.strip().lower() if isinstance(v, str) else v for v in value]
+    return value
+
+
+def naming_backends(settings):
+    """設定から試す方式の並び（使えない値は既定へ退き、ログに一言）。off は空の並び。"""
+    value = (settings or {}).get("naming_backend", DEFAULT_NAMING_BACKEND)
+    value = _normalize_backend(value)
+    error = naming_backend_error(value)
+    if error:
+        print(
+            f"[ProjectManager] {error}。{DEFAULT_NAMING_BACKEND} で名前をつけます",
+            flush=True,
+        )
+        value = DEFAULT_NAMING_BACKEND
+    if value == "off":
+        return ()
+    return (value,) if isinstance(value, str) else tuple(value)
+
+
+def generate_project_name(chat_text, settings=None, account=None):
+    """利用者が最初に書いた指示文から、プロジェクト名を自動生成する。
+
+    方式は設定 naming_backend で選ぶ: claude（既定・ヘッドレスの claude -p）/
+    ollama（今までの方式）/ off（自動で名前をつけず日時の名前）/ 順番つきの並び
+    （例 ["claude", "ollama"]: claude が失敗・時間切れ・名前にならないときは ollama）。
+    失敗した場合は例外を送出せず、日時ベースのフォールバック名を返して処理を継続させる。
 
     Args:
         chat_text: 命名の材料となる指示文
-        settings: ollama の接続設定（url / model / timeout）を含む辞書
+        settings: アプリの設定（naming_* と ollama_* と claude_exe）を含む辞書
+        account: claude で名前をつけるアカウントの名前（省くと新規作成の既定＝
+            accounts.unassigned_account。起動と同じ置き場・方式の環境変数で claude -p を起こす）
 
     Returns:
         (生成された名前, エラーメッセージ or None) のタプル。
-        エラーメッセージが None でない場合、名前はフォールバック名である。
+        エラーメッセージが None でない場合、名前はフォールバック名である
+        （off のときはエラーメッセージも None）。どの方式で名前がついたかは generate_project_name_detail。
+    """
+    name, error, _ = generate_project_name_detail(chat_text, settings, account)
+    return name, error
+
+
+def generate_project_name_detail(chat_text, settings=None, account=None):
+    """generate_project_name と同じで、どの方式で名前がついたかと落ちた理由も返す。
+
+    Returns:
+        (名前, エラーメッセージ or None, detail)。detail は
+        {"backend": 名前をつけた方式（日時の名前なら None）, "tried": [{"backend", "error"}...]}
     """
     settings = settings or {}
-    ollama_url = settings.get("ollama_url", "http://localhost:11434")
-    model = settings.get("ollama_model", "qwen3.5:9b")
-    timeout = settings.get("ollama_timeout", 60)
+    backends = naming_backends(settings)
+    detail = {"backend": None, "tried": []}
+    if not backends:
+        return fallback_project_name(), None, detail
 
     chat_text = (chat_text or "").strip()
     if not chat_text:
-        return fallback_project_name(), "内容が空のため自動命名できませんでした"
+        return fallback_project_name(), "内容が空のため自動命名できませんでした", detail
+    errors = []
+    for backend in backends:
+        if backend == "claude":
+            name, error = _generate_with_claude(chat_text, settings, account)
+        else:
+            name, error = _generate_with_ollama(chat_text, settings)
+        detail["tried"].append({"backend": backend, "error": error})
+        if error is None:
+            detail["backend"] = backend
+            if errors:
+                print(
+                    f"[ProjectManager] {backend} で名前をつけました（前の方式は失敗: {' ／ '.join(errors)}）",
+                    flush=True,
+                )
+            return name, None, detail
+        errors.append(f"{backend}: {error}")
+    message = " ／ ".join(errors) if len(errors) > 1 else errors[0].split(": ", 1)[1]
+    if len(errors) > 1:
+        print(
+            f"[ProjectManager] どの方式でも名前をつけられませんでした: {message}",
+            flush=True,
+        )
+    return fallback_project_name(), message, detail
+
+
+def _naming_timeout(settings):
+    try:
+        timeout = float(settings.get("naming_timeout_sec", DEFAULT_NAMING_TIMEOUT_SEC))
+        if timeout > 0:
+            return timeout
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_NAMING_TIMEOUT_SEC
+
+
+def naming_account(name=None):
+    """名前づけの claude -p を起こすアカウントの定義。
+
+    name を省くと新規作成の既定（accounts.unassigned_account・書いていなければ本家）。
+    使えなければ本家へ退く（名前づけだけなので起こせなくても日時の名前で続く）。
+    """
+    import accounts
+
+    try:
+        if name:
+            return accounts.require_usable(name)
+        return accounts.unassigned_account()
+    except accounts.AccountError as e:
+        print(f"[ProjectManager] 名前づけは本家で行います: {e}", flush=True)
+        return accounts.main_account()
+
+
+def _generate_with_claude(chat_text, settings, account=None):
+    """ヘッドレスの claude -p に名前を考えさせる（道具は使わせない・1往復だけ）。
+
+    起動（session_manager.launch_session）と同じく、アカウントの置き場（CLAUDE_CONFIG_DIR・HOME・USERPROFILE）と
+    方式の環境変数（provider の旗・アカウントの env）を当てて起こす。本アプリが別のアカウントの home を
+    HOME・USERPROFILE に持って動いていると、置き場を当てない claude -p は「Not logged in」で失敗した（2026-11-15 実測）。
+
+    出力は --output-format json の result を読む。起動できない・時間切れ・異常終了・
+    名前を取り出せないときは日時の名前とエラーの説明を返す。
+    """
+    # 起こし方は一斉指示（broadcaster.py）にそろえる。遅れて読む（作業場の作成だけの試験で
+    # session_manager を読み込まないため）
+    import accounts
+    import session_manager as sm
+
+    target = naming_account(account)
+    model = settings.get("naming_claude_model") or DEFAULT_NAMING_CLAUDE_MODEL
+    timeout = _naming_timeout(settings)
+    prompt = NAMING_PROMPT_TEMPLATE.format(chat=chat_text[-MAX_CHAT_CHARS:])
+    try:
+        exe = sm.resolve_claude_exe(settings.get("claude_exe") or None)
+        # 作業ディレクトリはアプリ自身のフォルダ。信頼確認の窓にヘッドレスでは誰も答えられないので登録しておく
+        config_path = accounts.claude_json(target)
+        if config_path:
+            sm.ensure_trusted(BASE_DIR, config_path=config_path)
+        else:
+            sm.ensure_trusted(BASE_DIR)
+        completed = subprocess.run(
+            [
+                exe,
+                "-p",
+                "--model",
+                str(model),
+                "--output-format",
+                "json",
+                # 名前を答えるだけ。1往復で終える
+                "--max-turns",
+                "1",
+                # 道具を全部切る（一部を禁じるだけだと、haiku が Read 等を呼ぼうとして1往復の上限で
+                # 異常終了した・2026-11-15 実測）。MCP も読まない
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                # 利用者のフック（作業完了の通知など）を名前づけのたびに走らせない。
+                # --bare は OAuth を読まずサブスクリプションで動かないので使わない
+                "--settings",
+                '{"disableAllHooks": true}',
+                # 名前づけの会話を記録に残さない（会話の一覧・使用量の集計に名前づけの分が増えないように・--print 専用）
+                "--no-session-persistence",
+            ],
+            # 指示文は標準入力で渡す（引数だと引用符・改行の扱いで崩れうる）
+            input=prompt,
+            cwd=BASE_DIR,
+            # CLAUDE* を落とし（子セッション判定の回避）、アカウントの置き場と方式の変数を当てる
+            env=accounts.apply_env(sm.sanitize_env(), target),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            fallback_project_name(),
+            f"claude（{model}）が {timeout:g} 秒以内に名前を返しませんでした",
+        )
+    except Exception as e:
+        return fallback_project_name(), f"claude で名前をつけられませんでした: {e}"
+    if completed.returncode != 0:
+        stderr = (completed.stderr or completed.stdout or "").strip()[:300]
+        return (
+            fallback_project_name(),
+            f"claude（{model}）が異常終了しました（code={completed.returncode}）: {stderr}",
+        )
+    raw_name = _claude_result_text(completed.stdout)
+    if raw_name is None:
+        return (
+            fallback_project_name(),
+            "claude の応答から名前を読み取れませんでした",
+        )
+    name = sanitize_project_name(raw_name)
+    if not name:
+        return (
+            fallback_project_name(),
+            "モデルの応答から有効な名前を抽出できませんでした",
+        )
+    return name, None
+
+
+def _claude_result_text(stdout):
+    """claude -p --output-format json の出力から result を取り出す（失敗の印なら None）。"""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        # 前に警告の行などが混ざったときは、最後の行を JSON として読む
+        try:
+            data = json.loads(text.splitlines()[-1])
+        except ValueError:
+            return None
+    if isinstance(data, list):
+        # 版によっては出来事の並びで返る。最後の result を使う
+        results = [d for d in data if isinstance(d, dict) and d.get("type") == "result"]
+        data = results[-1] if results else None
+    if not isinstance(data, dict) or data.get("is_error"):
+        return None
+    result = data.get("result")
+    return result if isinstance(result, str) and result.strip() else None
+
+
+def _generate_with_ollama(chat_text, settings):
+    """指示文を ollama へ渡して名前を作る（naming_backend=ollama・今までの方式）。
+
+    ollama が停止している、モデルが未取得であるなどの理由で失敗した場合は
+    日時ベースのフォールバック名とエラーの説明を返す。
+    """
+    ollama_url = settings.get("ollama_url", "http://localhost:11434")
+    model = settings.get("ollama_model", "qwen3.5:9b")
+    timeout = settings.get("ollama_timeout", 60)
 
     payload = {
         "model": model,
@@ -417,9 +676,32 @@ def scaffold_project_folder(abs_path):
     return warnings
 
 
+def handoff_scaffold():
+    """作業場に置く引き継ぎファイルの名前と、置くかどうか (名前, 置くか)。
+
+    設定 handoff_file（既定 NOW.md）・create_handoff_file（既定 true）に従う
+    （区切りの道 self_clear と同じ読み方。設定が読めなければ既定）。
+    """
+    try:
+        # 区切りの道と同じ名前を使う（設定の読み方を一か所にするため遅れて読む）
+        import self_clear
+
+        cfg = self_clear.text_config()
+        return cfg["handoff_file"], cfg["create_handoff_file"]
+    except Exception as e:  # 設定の読み違いで作業場の作成を止めない
+        print(f"[ProjectManager] 引き継ぎの設定を読めませんでした: {e}", flush=True)
+        return HANDOFF_FILE_NAME, True
+
+
 def _create_empty_handoff(abs_path):
-    """空の NOW.md を作る。既にあれば何もしない。戻り値は警告文（無事なら None）。"""
-    path = os.path.join(abs_path, HANDOFF_FILE_NAME)
+    """空の引き継ぎファイル（既定 NOW.md）を作る。既にあれば何もしない。
+
+    設定 create_handoff_file が false なら作らない。戻り値は警告文（無事なら None）。
+    """
+    name, create = handoff_scaffold()
+    if not create:
+        return None
+    path = os.path.join(abs_path, name)
     try:
         # "x" は排他作成。既にあるファイルを空で上書きしない
         with open(path, "x", encoding="utf-8"):
@@ -427,9 +709,7 @@ def _create_empty_handoff(abs_path):
     except FileExistsError:
         return None
     except OSError as e:
-        return (
-            f"{HANDOFF_FILE_NAME} を作れませんでした（あとで手で作ってください）: {e}"
-        )
+        return f"{name} を作れませんでした（あとで手で作ってください）: {e}"
     return None
 
 

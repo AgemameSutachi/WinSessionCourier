@@ -8,6 +8,8 @@
 
 --handoff を省くと、その会話のフォルダ（cwd）直下の NOW.md を引き継ぎにする。NOW.md が無いか
 空（空白だけ）で README.md があれば README.md（移行中の後ろ盾）。どちらを使ったかは claude-web-app の記録に残る。
+名前は claude-web-app の設定 handoff_file / handoff_fallback で替えられる（選ぶのはサーバー）。
+パスは Windows ではドライブ文字で始まる形、Windows 以外では / で始まる POSIX の形も使える。
 予約を入れたらすぐ終わる（待たない）。セッションはそのまま追加の作業をせずにターンを終える。
 ターンが終わって入力待ちが10秒続くと、claude-web-app が /clear を打ち、続けて
 「区切りの /clear が済みました。引き継ぎファイル「<パス>」を読んで、続きから進めてください。」を送る。
@@ -56,13 +58,48 @@ NOT_RESERVED_HINT = (
 )
 
 
+# Windows で動いているか（Git Bash 形・区切りの消えた形の見分けは Windows だけで行う。
+# Linux では /c/… も正しい絶対パスなので断らない）
+IS_WINDOWS = os.name == "nt"
+
+# 引き継ぎファイルの名前の既定（claude-web-app の設定 handoff_file / handoff_fallback で替わる。
+# 選ぶのはサーバーで、ここでは案内の文に使うだけ）
+DEFAULT_HANDOFF_FILE = "NOW.md"
+DEFAULT_HANDOFF_FALLBACK = "README.md"
+
+
+def _settings():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def app_port():
     """claude-web-app の待ち受けポート（設定が読めなければ既定の 5002）。"""
     try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            return int(json.load(f).get("port") or DEFAULT_PORT)
-    except (OSError, ValueError, TypeError, AttributeError):
+        return int(_settings().get("port") or DEFAULT_PORT)
+    except (ValueError, TypeError):
         return DEFAULT_PORT
+
+
+def handoff_names():
+    """案内に使う引き継ぎファイルの名前 (handoff_file, handoff_fallback か None)。"""
+    settings = _settings()
+    primary = settings.get("handoff_file")
+    if not isinstance(primary, str) or not primary.strip():
+        primary = DEFAULT_HANDOFF_FILE
+    fallback = settings.get("handoff_fallback", DEFAULT_HANDOFF_FALLBACK)
+    if not isinstance(fallback, str) or not fallback.strip():
+        fallback = None
+    return primary, fallback
+
+
+def _names_text(primary, fallback):
+    """「NOW.md（無いか空なら README.md）」の形。"""
+    return f"{primary}（無いか空なら {fallback}）" if fallback else primary
 
 
 def _call(base, method, body=None):
@@ -91,6 +128,8 @@ def main(argv=None):
             stream.reconfigure(errors="backslashreplace")
         except (AttributeError, ValueError):
             pass
+    primary, fallback = handoff_names()
+    names = _names_text(primary, fallback)
     parser = argparse.ArgumentParser(
         description=(
             "自分のセッションの /clear と引き継ぎの読み直しを予約する（すぐ終わる）。"
@@ -101,8 +140,8 @@ def main(argv=None):
     action.add_argument(
         "--handoff",
         help="引き継ぎファイルのパス（Windows 形式。例 C:/work/handoff.md。"
-        "相対なら今のフォルダから。/c/... の形は使えない）。"
-        "省くと、この会話のフォルダ直下の NOW.md（無いか空なら README.md）",
+        "相対なら今のフォルダから。Windows では /c/... の形は使えない）。"
+        f"省くと、この会話のフォルダ直下の {names}",
     )
     action.add_argument("--cancel", action="store_true", help="予約を取り消す")
     parser.add_argument(
@@ -122,13 +161,13 @@ def main(argv=None):
     if args.cancel:
         method, body = "DELETE", None
     elif args.handoff is None:
-        # 既定の引き継ぎ（会話の cwd 直下の NOW.md、無いか空なら README.md）はサーバーが選ぶ。
+        # 既定の引き継ぎ（会話の cwd 直下の NOW.md、無いか空なら README.md。設定で替わる）はサーバーが選ぶ。
         # シェルの今のフォルダは cd で動いていることがあるため、ここでは探さない
         method, body = "POST", {}
         if args.wait_sec is not None:
             body["wait_sec"] = args.wait_sec
     else:
-        if DRIVE_RELATIVE_PATTERN.match(args.handoff):
+        if IS_WINDOWS and DRIVE_RELATIVE_PATTERN.match(args.handoff):
             # 例「C:Usersname…」: 引用符なしの Bash で C:\Users\… の \ が消えた形
             print(
                 f"引き継ぎファイルのパスの区切りが消えています: {args.handoff}"
@@ -137,7 +176,7 @@ def main(argv=None):
                 file=sys.stderr,
             )
             return EXIT_REFUSED
-        if GIT_BASH_PATH_PATTERN.match(args.handoff):
+        if IS_WINDOWS and GIT_BASH_PATH_PATTERN.match(args.handoff):
             print(
                 f"引き継ぎファイルのパスが Git Bash の形です: {args.handoff}。"
                 "C:/work/handoff.md のような Windows の形で打ち直してください。"
@@ -201,7 +240,8 @@ def main(argv=None):
             hint += (
                 "サブエージェントから打っていないなら、claude-web-app が再起動前の古い版で、"
                 "--handoff を省いた呼び出しを認めていない可能性があります。"
-                "--handoff <NOW.md か README.md の絶対パス（/ 区切り）> を付けて打ち直してください。"
+                f"--handoff <{primary}{f' か {fallback}' if fallback else ''} の絶対パス（/ 区切り）> "
+                "を付けて打ち直してください。"
             )
         print(
             f"断られました（HTTP {status}・{code}）: {reply.get('error')}。{hint}",
@@ -223,9 +263,11 @@ def main(argv=None):
             else "取り消す予約はありませんでした。"
         )
         return EXIT_OK
+    # 出どころ now は設定 handoff_file、readme は handoff_fallback（サーバーと同じ設定ファイルを読む）
     source_note = {
-        "now": "（--handoff を省いたので NOW.md を使います）",
-        "readme": "（--handoff を省き、NOW.md が無いか空なので README.md を使います）",
+        "now": f"（--handoff を省いたので {primary} を使います）",
+        "readme": f"（--handoff を省き、{primary} が無いか空なので "
+        f"{fallback or DEFAULT_HANDOFF_FALLBACK} を使います）",
     }.get(result.get("handoff_source"), "")
     quiet_until = result.get("quiet_until")
     if quiet_until:
@@ -240,7 +282,7 @@ def main(argv=None):
         f"（{result.get('name') or '名前なし'}・pid {result.get('pid')}・"
         f"{result.get('deadline')} まで待つ）。"
         "このあと追加の作業をせずに、短い完了報告でターンを終えてください"
-        "（「続けます」「進めます」で終えない。継続のフックに差し戻されて作業が増えるため）。"
+        "（作業を続けると、そのぶん区切りが遅れます）。"
         f"{when}、新しい会話に"
         f"「{result.get('handoff')}」を読む指示が届きます。"
         "予約の後に作業を足したら、終える前に引き継ぎファイルを書き直してください。"

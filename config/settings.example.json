@@ -14,6 +14,13 @@
     "ollama_url": "http://localhost:11434",
     "ollama_model": "qwen3.5:9b",
     "ollama_timeout": 60,
+    "naming_backend": "claude",
+    "naming_claude_model": "haiku",
+    "naming_timeout_sec": 60,
+    "handoff_file": "NOW.md",
+    "handoff_fallback": "README.md",
+    "create_handoff_file": true,
+    "prompt_cache_ttl_minutes": 60,
     "claude_exe": "",
     "auto_clear_mode": "dry_run",
     "inbox_enabled": true,
@@ -22,8 +29,12 @@
     "mirror_account": "",
     "five_hour_max_pct": 80,
     "unassigned_account": "",
+    "claude_provider": "subscription",
+    "env_passthrough": [],
+    "remote_control": "on",
+    "usage_week_start": {"weekday": "sunday", "time": "20:00", "timezone": "+09:00"},
     "machine_send": {"senders": {}, "sources": []},
     "quota_resume_mode": "on",
     "quota_alert_mode": "on",
-    "liaison": {"tool": "", "from": "claude-web-app", "to": "管理役", "permission_wait_minutes": 10}
+    "liaison": {"tool": "", "from": "claude-web-app", "to": "<知らせの宛先>", "permission_wait_minutes": 10}
 }

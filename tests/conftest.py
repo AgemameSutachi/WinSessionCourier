@@ -10,10 +10,16 @@
 起こした子の台帳（~/.claude-web-app/launched.json）も一時フォルダへ向ける。本物の launch_session・record_launched を
 呼ぶ試験が本物の台帳に試験のプロセスの記録を書き、掃除で生きている子の記録まで消した（2026-11-02・伝言 8bc5f64d28af。
 19:25 の学マスの予定タスクが 403 not_managed で断られた）。試験の前後で本物の台帳が変わっていたら、全体を失敗にする。
+
+置き場そのもの（app_state.STATE_DIR）も、アプリのモジュールを読み込む前に環境変数 CLAUDE_WEB_APP_STATE_DIR で
+一時フォルダへ向ける（2026-11-15・評価役の試しの台本が本物の置き場に書いた件）。向け先が無いまま pytest の中で
+読み込むと app_state が止めるので、ここで必ず向けてから読み込む。終わりにその一時フォルダを片付ける。
 """
 
 import os
+import shutil
 import sys
+import tempfile
 
 import pytest
 
@@ -21,13 +27,18 @@ import pytest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
+# 状態の置き場を一時フォルダへ向ける（アプリのモジュールを読み込む前に。読み込みのときに置き場が決まるため）。
+# 前から値があっても上書きする（片付けで消すのは自分で作ったこのフォルダだけ）
+TRIAL_STATE_DIR = tempfile.mkdtemp(prefix="claude-web-app-state-")
+_PREVIOUS_STATE_ENV = os.environ.get("CLAUDE_WEB_APP_STATE_DIR")
+os.environ["CLAUDE_WEB_APP_STATE_DIR"] = TRIAL_STATE_DIR
+
 import json
-import shutil
-import tempfile
 import time
 import uuid
 
 import accounts
+import app_state
 import auto_clear
 import liaison
 import machine_send
@@ -39,10 +50,10 @@ import self_clear
 import send_history
 import session_manager
 
-# 本物の台帳の置き場（読み込んだ時点の値。試験はここに書いてはいけない）
-REAL_LAUNCHED_REGISTRY = session_manager.LAUNCHED_REGISTRY
-# 本物の状態の置き場（~/.claude-web-app）
-REAL_APP_STATE_DIR = session_manager.APP_STATE_DIR
+# 本物の状態の置き場（~/.claude-web-app。試験はここに書いてはいけない）
+REAL_APP_STATE_DIR = app_state.REAL_STATE_DIR
+# 本物の台帳（session_manager.LAUNCHED_REGISTRY は上で一時フォルダへ向けたので、本物の置き場から組み立てる）
+REAL_LAUNCHED_REGISTRY = os.path.join(REAL_APP_STATE_DIR, "launched.json")
 # 前後で比べる本物のファイル。本番の 5002 がめったに書かないものだけ（普段から書く記録・状態を入れると、
 # 試験と関係なく失敗する。それらは一時の置き場を向いていることを test_registry_isolation.py で確かめる）
 GUARDED_REAL_FILES = (
@@ -160,6 +171,12 @@ def pytest_sessionfinish(session, exitstatus):
             "このプロジェクトの子を起こした・取り込んだ場合も出ます）"
         )
         session.exitstatus = 1
+    # 一時の置き場を片付け、環境変数を元に戻す
+    shutil.rmtree(TRIAL_STATE_DIR, ignore_errors=True)
+    if _PREVIOUS_STATE_ENV is None:
+        os.environ.pop("CLAUDE_WEB_APP_STATE_DIR", None)
+    else:
+        os.environ["CLAUDE_WEB_APP_STATE_DIR"] = _PREVIOUS_STATE_ENV
 
 
 @pytest.fixture(autouse=True)
@@ -187,6 +204,9 @@ def _no_real_launched_registry(monkeypatch, tmp_path):
     monkeypatch.setattr(quota_alert, "CONFIG_FILE", str(tmp_path / "ntfy.ini"))
     monkeypatch.setattr(machine_send, "STATE_FILE", str(state / "machine_send.json"))
     monkeypatch.setattr(self_clear, "RESULT_LOG", str(state / "self_clear.log.jsonl"))
+    # 引き継ぎの名前・区切りの文の設定（本物の config/settings.json を読まない＝既定で試す）
+    monkeypatch.setattr(self_clear, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+    self_clear.reset_settings_cache()
     monkeypatch.setattr(send_history, "APP_STATE_DIR", str(state))
     monkeypatch.setattr(send_history, "HISTORY_FILE", str(state / "send_history.jsonl"))
     monkeypatch.setattr(relogin_manager, "CHECK_DIR", str(state / "relogin-check"))

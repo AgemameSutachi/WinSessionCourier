@@ -219,3 +219,4 @@ config/settings.json
 config/slackapi.ini
 # ntfy の送り先（トピック名とトークンは鍵そのもの・quota_alert.py）
 config/ntfy.ini
+_trash/

@@ -15,7 +15,8 @@
       バックグラウンドスレッドで行い、開始要求へは即座に応答する。
     - 二重実行はしない（実行中に開始要求が来たら BroadcastBusyError）。
     - 起動時は session_manager.sanitize_env() で CLAUDE* 環境変数を
-      除去する（子セッション判定を避けるため）。
+      除去し（子セッション判定を避けるため）、本家のアカウントの置き場と方式の変数を
+      accounts.apply_env で当てる（名前づけの claude -p と同じ形）。本家の定義に誤りがあれば起こさない。
 """
 
 import datetime
@@ -25,6 +26,7 @@ import subprocess
 import threading
 import uuid
 
+import accounts
 import session_manager as sm
 
 # --- 定数定義 ---------------------------------------------------------------
@@ -189,6 +191,10 @@ def _run_job(job, claude_exe):
     raw_output = ""
     returncode = None
     try:
+        main = accounts.main_account()
+        if main.get("error"):
+            # 起動（require_usable）と同じく、誤りのある定義の env は子へ渡さない
+            raise ValueError(f"本家のアカウントの設定に誤りがあります: {main['error']}")
         completed = subprocess.run(
             # SendMessage だけを許可し、配送以外の操作の許可待ちで止まらないようにする。
             # ★ --allowedTools は可変長オプションのため、後ろに置くとプロンプトまで
@@ -196,7 +202,9 @@ def _run_job(job, claude_exe):
             #   （実測: 後置すると "Input must be provided..." で異常終了した）。
             [claude_exe, "-p", prompt, "--allowedTools", "SendMessage"],
             cwd=BASE_DIR,
-            env=sm.sanitize_env(),  # CLAUDE* を落とす（子セッション判定の回避）
+            # CLAUDE* を落とし（子セッション判定の回避）、本家のアカウントの置き場と方式の変数を当てる
+            # （名前づけの claude -p と同じ形。当てないと bedrock・vertex の方式で旗が載らない・2026-11-15）
+            env=accounts.apply_env(sm.sanitize_env(), main),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -214,6 +222,12 @@ def _run_job(job, claude_exe):
         error = f"claude -p が {timeout} 秒以内に終わりませんでした"
     except OSError as e:
         error = f"claude -p を起動できませんでした: {e}"
+    except Exception as e:
+        # 本家の設定の env に文字列でない値がある等（TypeError）。ジョブが running のまま固まり、
+        # 次の一斉指示をすべて断るのを防ぐ（2026-11-15 公開前の評価3周目 中1）
+        error = (
+            f"claude -p を起動できませんでした（設定の env を確かめてください）: {e}"
+        )
 
     results = parse_results(job["targets"], raw_output)
 

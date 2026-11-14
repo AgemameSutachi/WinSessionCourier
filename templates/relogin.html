@@ -209,21 +209,39 @@
             return row ? row.expiry : null;
         }
 
+        // サブスクリプションでない方式（API キー・Bedrock・Vertex）のアカウントは、ログイン更新を使えない
+        function reloginOff(a) {
+            return !!(a && a.features && a.features.relogin === false);
+        }
+
         function renderAccounts(rows, loginAccount) {
             accountRows = rows || [];
             const card = document.getElementById("account-card");
+            // どのアカウントも使えない方式なら、開始・確かめるを押せなくして理由を出す
+            const allOff = accountRows.length > 0 && accountRows.every(reloginOff);
+            document.getElementById("btn-start").disabled = allOff;
+            document.getElementById("btn-check").disabled = allOff;
+            if (allOff) {
+                showMessage(`この機械のアカウントは ${accountRows.map(a => a.provider_label || a.provider).join("・")} の方式なので、ログイン更新は使えません（サブスクリプションでログインする方式だけ）。`, "bad");
+            }
             if (accountRows.length < 2) { card.classList.add("hidden"); return; }
             const select = document.getElementById("account");
-            const keep = loginAccount || select.value || accountRows[0].name;
-            // 設定に誤りがあるアカウントは選ばせない（開始を押しても直らないため）
+            const firstOn = accountRows.find(a => a.usable !== false && !reloginOff(a));
+            // 前の選択が使えない（設定の誤り・この方式では使えない）なら、最初に使えるものへ寄せる
+            const usableName = n => accountRows.some(a => a.name === n && a.usable !== false && !reloginOff(a));
+            const keep = loginAccount
+                || (usableName(select.value) ? select.value : "")
+                || (firstOn || accountRows[0]).name;
+            // 設定に誤りがある・使えない方式のアカウントは選ばせない（開始を押しても直らないため）
             select.innerHTML = accountRows.map(a =>
-                `<option value="${escapeHtml(a.name)}"${a.name === keep ? " selected" : ""}${a.usable === false ? " disabled" : ""}>` +
-                `${escapeHtml(a.label)}${a.usable === false ? "（設定に誤りがあり使えません）" : ""}</option>`).join("");
+                `<option value="${escapeHtml(a.name)}"${a.name === keep ? " selected" : ""}${a.usable === false || reloginOff(a) ? " disabled" : ""}>` +
+                `${escapeHtml(a.label)}${a.usable === false ? "（設定に誤りがあり使えません）" : reloginOff(a) ? "（この方式では使えません）" : ""}</option>`).join("");
             // ログインの手続きを開いている間は、そのアカウントに固定する（別のアカウントの手続きと取り違えないように）
             select.disabled = !!loginAccount;
             document.getElementById("account-expiries").innerText = accountRows.map(a => {
                 const e = a.expiry || {};
-                const text = e.error ? e.error : !e.exists ? "資格情報なし（ログインしていません）" : `${fmt(e.refresh_expires_at)} まで`;
+                const text = reloginOff(a) ? `${a.provider_label || a.provider} の方式（ログインの期限はありません）`
+                    : e.error ? e.error : !e.exists ? "資格情報なし（ログインしていません）" : `${fmt(e.refresh_expires_at)} まで`;
                 return `${a.label}: ${text}`;
             }).join("\n");
             card.classList.remove("hidden");

@@ -109,11 +109,18 @@ class ReloginError(Exception):
 
 
 def _account(name):
-    """名前からアカウントの定義（省略は本家）。使えなければ ReloginError。"""
+    """名前からアカウントの定義（省略は本家）。使えない・サブスクリプションの方式でなければ ReloginError。"""
     try:
-        return accounts.require_usable(name or accounts.main_account()["name"])
+        account = accounts.require_usable(name or accounts.main_account()["name"])
     except accounts.AccountError as e:
         raise ReloginError(str(e))
+    if not accounts.features(account)["relogin"]:
+        view = accounts.provider_view(account)
+        raise ReloginError(
+            f"{account['label']} は {view['provider_label']} の方式なので、ログイン更新は使えません"
+            "（ログイン更新は claude.ai のサブスクリプションでログインする方式だけ）"
+        )
+    return account
 
 
 def credentials_path(account=None):
@@ -268,7 +275,8 @@ def _close_orphans():
     """専用フォルダで動いている claude（本アプリの再起動で取り残されたもの）を閉じる。"""
     for proc in psutil.process_iter(["name"]):
         try:
-            if "claude" not in (proc.info.get("name") or "").lower():
+            # npm で入れた claude（node）も見る（session_manager と同じ判定）
+            if not sm.is_claude_process(proc):
                 continue
             if sm._same_path(proc.cwd(), RELOGIN_DIR):
                 _close(proc.pid)
@@ -315,10 +323,16 @@ def status():
                 "label": account["label"],
                 "main": account["main"],
                 "usable": not account["error"],
+                # 方式（サブスクリプションでなければ relogin が False・画面は選ばせない）
+                **accounts.provider_view(account),
                 "expiry": (
                     {"exists": False, "error": account["error"]}
                     if account["error"]
-                    else read_expiry(account)
+                    else (
+                        read_expiry(account)
+                        if accounts.features(account)["relogin"]
+                        else {"exists": False, "not_applicable": True}
+                    )
                 ),
             }
         )

@@ -6,7 +6,7 @@
 
 install() は sys.stdout / sys.stderr を SafeStream に替え、
 - 元の出力へ書いて失敗しても例外を出さない（失敗した出力にはそれ以降書かない）
-- 同じ内容を行頭に時刻を付けてログファイル（既定 ~/.claude-web-app/server.log）へも書く
+- 同じ内容を行頭に時刻を付けてログファイル（本アプリは <app_state.STATE_DIR>/server.log＝本番は ~/.claude-web-app/server.log を渡す）へも書く
 ようにする。ログファイルが書けないときも黙って続け、少し後に開き直す
 （出力のせいで処理を止めない）。
 """
