@@ -2,7 +2,7 @@
 """枠が戻った子への続きの依頼（quota_resume.py）・管理役への知らせ（liaison.py）・
 会話の末尾を読む口（transcript_tail.py・GET /api/sessions/<pid>/tail）の試験。
 
-本物の子へは何も送らない（送る関数は差し替える）。送り箱へも置かない（claude_send は偽物）。
+本物の子へは何も送らない（送る関数は差し替える）。送り箱へも置かない（notify_tool は偽物）。
 
 実行方法:
     <python> -m pytest tests/test_quota_resume.py --rootdir <このプロジェクト>
@@ -503,7 +503,7 @@ class FakeTool:
         return os.path.join(spool, f"{sender}-{len(self.puts)}.json")
 
 
-LIAISON_ON = {"liaison": {"tool": "C:/x/claude_send.py"}}
+LIAISON_ON = {"liaison": {"tool": "C:/x/notify_tool.py"}}
 
 
 def make_liaison(tmp_path, tool=None, settings=LIAISON_ON):

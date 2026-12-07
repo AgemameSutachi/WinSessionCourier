@@ -91,6 +91,7 @@ _state = {
     "url": None,
     "code_sent": False,
     "account": None,
+    "unresolved": None,
 }
 
 
@@ -252,6 +253,52 @@ def _tail(lines, count=20):
     return [line for line in lines if line.strip()][-count:]
 
 
+# 枠の線だけの行（罫線と空白だけ）。画面の写しから取り除く
+BORDER_LINE = re.compile(r"[\s─-╿|]+")
+
+
+def _full_screen(lines):
+    """画面の写しの全文（枠の線だけの行を除き、行の両端の枠と続く空行をまとめたもの）。
+
+    URL を取り出せなかったとき、人が画面を見て続けられるように返す。コードを打つ前の画面だけに使う。
+    """
+    result = []
+    for line in lines:
+        if not line.strip() or BORDER_LINE.fullmatch(line):
+            # 枠の線だけの行は捨て、空行は続けて2つ以上にしない
+            if line.strip() or (result and result[-1] == ""):
+                continue
+            result.append("")
+            continue
+        text = line.rstrip()
+        if text.strip()[:1] in BOX_CHARS or text[-1:] in BOX_CHARS:
+            # 枠の中に描かれた行は両端の枠と、枠の内側の余白を外す
+            text = text.strip().strip(BOX_CHARS).strip()
+        result.append(text)
+    while result and result[0] == "":
+        result.pop(0)
+    while result and result[-1] == "":
+        result.pop()
+    return result
+
+
+def _safe_screen(pid):
+    """画面を読む（読めなければ空）。URL が取れなかった道で写しを添えるのに使う。"""
+    try:
+        return _full_screen(_screen(pid))
+    except Exception as e:
+        print(f"[Relogin] screen read failed: {type(e).__name__}", flush=True)
+        return []
+
+
+def _alive(pid, create_time):
+    """起こしたログイン用の claude がまだ動いているか（pid の再利用は開始時刻で見分ける）。"""
+    try:
+        return abs(psutil.Process(pid).create_time() - create_time) <= 2.0
+    except psutil.Error:
+        return False
+
+
 def _close(pid):
     """ログイン用の claude を閉じる（子のプロセスも）。"""
     try:
@@ -293,6 +340,7 @@ def _clear_state():
             "url": None,
             "code_sent": False,
             "account": None,
+            "unresolved": None,
         }
     )
 
@@ -346,6 +394,12 @@ def status():
                 "started_at": _state.get("started_at"),
                 "code_sent": _state.get("code_sent"),
                 "account": _state.get("account"),
+                # URL が取れなかった手続きは、コードを打つ前の写しと理由を添える（打った後は返さない）
+                **(
+                    _state.get("unresolved") or {}
+                    if not _state.get("code_sent")
+                    else {}
+                ),
             }
             if pid
             else {"active": False}
@@ -357,17 +411,23 @@ def start(claude_exe=None, account=None):
     """ログイン用の claude を新しく起こして /login を打ち、OAuth の URL を返す。
 
     前の手続きが残っていれば閉じてから起こす（使い回すと、コードを打った後の画面や
-    使用済みの URL を返してしまうため）。失敗したら起こしたものを閉じる。
+    使用済みの URL を返してしまうため）。
+
+    URL を取り出せなかったときは（入力待ちの時間切れ・URL の時間切れ・打ち込みの失敗のどれでも）
+    手続きを閉じずに残し、画面の写しの全文を返す。人が写しを見て、貼り付け欄が出ていれば
+    そのままコードを送って続けられる（2026-11-30・ユーザー原文「url検出できなかったとしても
+    コンソール内容全部出してそのまま続けられるようにするべき」）。
 
     Args:
         claude_exe: claude の実行ファイル（省略は PATH）
         account: ログインし直すアカウントの名前（省略は本家）
 
     Returns:
-        dict: url（取り出せなければ None）/ screen（URL が取れないときだけ。コードを打つ前の画面）/ account
+        dict: url（取り出せなければ None）/ screen（URL が取れないときだけ。コードを打つ前の画面の全文）/
+        account / stage・note（URL が取れないときだけ。どこで取れなかったかと人向けの説明）
 
     Raises:
-        ReloginError: 起動・打ち込みに失敗した場合
+        ReloginError: 起動に失敗した場合・ログイン用の claude が途中で終了した場合
     """
     target = _account(account)
     with _lock:
@@ -399,6 +459,7 @@ def start(claude_exe=None, account=None):
                 "url": None,
                 "code_sent": False,
                 "account": target["name"],
+                "unresolved": None,
             }
         )
     # 誰も画面を開かなくても、放置された手続きは IDLE_CLOSE_SEC で閉じる
@@ -406,40 +467,73 @@ def start(claude_exe=None, account=None):
     timer.daemon = True
     timer.start()
 
+    def unresolved(stage, note):
+        """URL が取れなかった道の応答。手続きは閉じずに残し、画面の写しの全文を添える。
+
+        コードを打つ前なので画面にコードは無い。人が写しを見て、貼り付け欄が出ていれば
+        そのまま /api/relogin/code にコードを貼って続けられる（15 分の自動終了は生きている）。
+        ログイン用の claude が終わっていたら、続けられないので ReloginError にする。
+        """
+        screen = _safe_screen(pid)
+        if not _alive(pid, create_time):
+            cancel(expected_pid=pid)
+            raise ReloginError(
+                f"ログイン用の claude が途中で終了しました（{note}）",
+                screen=screen,
+            )
+        print(f"[Relogin] no url ({stage}): {len(screen)} lines", flush=True)
+        # ページを開き直しても写しを出せるように控える（コードを打つ前の画面だけ。打ったら返さない）
+        with _lock:
+            if _state.get("pid") == pid:
+                _state["unresolved"] = {"screen": screen, "stage": stage, "note": note}
+        return {
+            "url": None,
+            "screen": screen,
+            "account": target["name"],
+            "stage": stage,
+            "note": note,
+        }
+
     try:
         # 入力待ちになるのを待ってから /login を打つ
         if not sm._wait_state(
             pid, lambda s: s.get("status") == "idle", START_IDLE_TIMEOUT_SEC
         ):
-            raise ReloginError(
-                "ログイン用の claude が入力待ちになりませんでした。画面の末尾: "
-                + " / ".join(_tail(_screen(pid), 8))
+            # 何かの確認で止まっている恐れがあるので、/login は打たずに画面を見せる
+            stage, note = (
+                "idle_timeout",
+                f"{START_IDLE_TIMEOUT_SEC} 秒待っても入力待ちになりませんでした。/login はまだ打っていません",
             )
-        _type(pid, "/login", enter=True)
-
-        pressed_method = False
-        lines = []
-        deadline = time.time() + URL_TIMEOUT_SEC
-        while time.time() < deadline:
-            time.sleep(POLL_SEC)
-            lines = _screen(pid)
-            url = extract_url(lines)
-            if url:
-                # 別のタブの「開始」で入れ替わっていたら、古い URL を書き込まない
-                with _lock:
-                    if _state.get("pid") == pid:
-                        _state["url"] = url
-                return {"url": url, "screen": [], "account": target["name"]}
-            text = "\n".join(lines).lower()
-            if not pressed_method and any(m in text for m in LOGIN_METHOD_MARKERS):
-                # 方式の選択は既定（先頭＝Claude のサブスクリプション）のまま Enter で進める
-                _type(pid, "", enter=True)
-                pressed_method = True
-        # URL は取れなかったが、手続きは残して画面を見せる（コードを打つ前なので画面にコードは無い）
-        return {"url": None, "screen": _tail(lines), "account": target["name"]}
-    except Exception:
-        cancel(expected_pid=pid)
-        raise
+        else:
+            _type(pid, "/login", enter=True)
+            pressed_method = False
+            deadline = time.time() + URL_TIMEOUT_SEC
+            while time.time() < deadline:
+                time.sleep(POLL_SEC)
+                lines = _screen(pid)
+                url = extract_url(lines)
+                if url:
+                    # 別のタブの「開始」で入れ替わっていたら、古い URL を書き込まない
+                    with _lock:
+                        if _state.get("pid") == pid:
+                            _state["url"] = url
+                    return {"url": url, "screen": [], "account": target["name"]}
+                text = "\n".join(lines).lower()
+                if not pressed_method and any(m in text for m in LOGIN_METHOD_MARKERS):
+                    # 方式の選択は既定（先頭＝Claude のサブスクリプション）のまま Enter で進める
+                    _type(pid, "", enter=True)
+                    pressed_method = True
+            stage, note = (
+                "url_timeout",
+                f"/login を打って {URL_TIMEOUT_SEC} 秒待ちましたが、画面から URL を取り出せませんでした",
+            )
+    except ReloginError as e:
+        # 打ち込み・画面の読み取りの失敗も、手続きは閉じずに画面を見せる
+        stage, note = "error", str(e)
+    except Exception as e:
+        print(f"[Relogin] start error: {type(e).__name__}: {e}", flush=True)
+        stage, note = "error", f"思わぬ失敗です（{type(e).__name__}）"
+    return unresolved(stage, note)
 
 
 def _redact(lines, code):

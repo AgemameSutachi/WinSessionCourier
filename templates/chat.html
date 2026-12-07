@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>会話（PID {{ pid }}）</title>
+    <title>会話（PID {{ pid }}） - {{ app_name }}</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600&display=swap" rel="stylesheet">
@@ -515,7 +515,7 @@
                 inboxReady = data.inbox;
                 document.getElementById("chat-name").innerText = data.name || data.project_key || `PID ${PID}`;
                 document.getElementById("chat-sub").innerText = `${data.project_key || data.cwd} ・ PID ${PID}${managed ? "" : " ・ 管理対象外"}`;
-                document.title = `会話: ${data.name || data.project_key || PID}`;
+                document.title = `会話: ${data.name || data.project_key || PID} - ` + {{ app_name|tojson }};
                 appendItems(data.items);
                 if (!data.items.length) {
                     document.getElementById("items").innerHTML = '<div class="notice">まだ発言がありません。</div>';

@@ -15,12 +15,17 @@ import auto_clear
 import conftest
 import liaison
 import machine_send
-import migration_drill
 import quota_resume
 import relogin_manager
 import self_clear
 import send_history
 import session_manager as sm
+
+try:
+    # 移行の練習の台本（作者の運用向け・公開の木には入れない）
+    import migration_drill
+except ImportError:
+    migration_drill = None
 
 
 def _inside_real(path):
@@ -43,8 +48,13 @@ def test_record_launched_writes_only_temp(tmp_path):
     assert conftest._guarded_fingerprints() == before
 
 
-def test_registry_harm_tells_test_writes_from_app_launches(tmp_path):
+def test_registry_harm_tells_test_writes_from_app_launches(tmp_path, monkeypatch):
     """見張りは、生きている記録が消えた・試験の記録が足されたときだけ跡とみなし、5002 が子を足しただけなら黙る。"""
+    # 作業場を一時フォルダの外の名前にする（木を一時フォルダの下に置いて走らせると、
+    # 作業場の記録が「一時フォルダの記録」にも当たり、下の「試験の前からの記録」が跡に見える）
+    monkeypatch.setattr(
+        conftest, "PROJECT_ROOT", os.path.join(os.path.abspath(os.sep), "work", "proj")
+    )
     me = str(os.getpid())
     live = {me: {"create_time": sm._process_create_time(os.getpid()), "name": "live"}}
     # 生きている記録が消えた（掃除で消した形）
@@ -88,10 +98,11 @@ def test_module_state_paths_point_to_temp():
         "relogin_manager.CHECK_DIR": relogin_manager.CHECK_DIR,
         "sm.RELOGIN_DIR": sm.RELOGIN_DIR,
         "relogin_manager.RELOGIN_DIR": relogin_manager.RELOGIN_DIR,
-        "migration_drill.STATE_DIR": migration_drill.STATE_DIR,
-        "migration_drill.LOG_PATH": migration_drill.LOG_PATH,
-        "migration_drill.PHASE_PATH": migration_drill.PHASE_PATH,
     }
+    if migration_drill is not None:
+        paths["migration_drill.STATE_DIR"] = migration_drill.STATE_DIR
+        paths["migration_drill.LOG_PATH"] = migration_drill.LOG_PATH
+        paths["migration_drill.PHASE_PATH"] = migration_drill.PHASE_PATH
     leaked = {k: v for k, v in paths.items() if _inside_real(v)}
     assert leaked == {}
 

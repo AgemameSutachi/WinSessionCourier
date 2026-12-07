@@ -34,6 +34,9 @@ import session_manager as sm
 import session_task_launcher
 import usage_tracker as ut
 
+# 本番は Windows。配下の作業場を「\projects\<名前>」の形の後ろで辿るなど Windows のパスの意味だけを試すもの
+WINDOWS_PATHS = pytest.mark.skipif(os.name != "nt", reason="Windows のパスの意味を試す")
+
 
 @pytest.fixture
 def homes(tmp_path, monkeypatch):
@@ -2225,8 +2228,14 @@ def test_rename_keeps_main_even_with_broken_default(homes, tmp_path):
     assert accounts.resolve(new_path) == ("mainacct", "explicit_main")
 
 
+@WINDOWS_PATHS
 def test_rename_keeps_sub_workspaces_and_counts_both(homes, tmp_path, capsys):
-    """配下の作業場も、台帳の行は付け替え、本家の記録だけで決まっていたものは固定する（評価1周目の中）。"""
+    """配下の作業場も、台帳の行は付け替え、本家の記録だけで決まっていたものは固定する（評価1周目の中）。
+
+    Windows 以外で飛ばす理由: _sub_workspace_tails は後ろを「\\projects\\kid-main」の形で作り、
+    孫（deep）を探すときにそれを足したパスを開く。Linux では \\ が区切りでないためそのフォルダが無く、
+    孫が見つからずに固定が1件減る（3 のはずが 2）。
+    """
     _with_unassigned(homes, "subacct")
     parent = tmp_path / "work" / "parent"
     kid_main = parent / "projects" / "kid-main"

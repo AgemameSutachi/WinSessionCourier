@@ -18,6 +18,9 @@ import transcript_tail
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# 本番は Windows。C:\W と c:/w を同じ作業フォルダと見る、など Windows のパスの意味だけを試すもの
+WINDOWS_PATHS = pytest.mark.skipif(os.name != "nt", reason="Windows のパスの意味を試す")
+
 
 def user(text, ts="2027-01-15T01:00:00Z", **extra):
     return {
@@ -300,8 +303,14 @@ def test_hub_shrink_overflow_and_cwd_change(tmp_path, monkeypatch):
     other = dict(state, cwd="C:/other")
     assert [e for e, _ in hub.tick(10, other)] == ["chat_gone"]
     assert hub.tick(10, other) == []
-    # 大小・区切りの違いは同じ作業フォルダ
-    hub2, _ = make_hub(tmp_path)
+
+
+@WINDOWS_PATHS
+def test_hub_cwd_case_and_separator_are_same(tmp_path):
+    """大小・区切りの違いは同じ作業フォルダ（終わった扱いにしない）。"""
+    hub2, paths = make_hub(tmp_path)
+    write_rows(paths["s1"], [user("一")])
+    state = {"sessionId": "s1", "cwd": "C:/w", "status": "idle"}
     hub2.subscribe("B", 12, "s1", None, dict(state, cwd="C:\\W"))
     assert [e for e, _ in hub2.tick(12, dict(state, cwd="c:/w"))] != ["chat_gone"]
 

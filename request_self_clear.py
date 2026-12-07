@@ -11,7 +11,7 @@
 名前は claude-web-app の設定 handoff_file / handoff_fallback で替えられる（選ぶのはサーバー）。
 パスは Windows ではドライブ文字で始まる形、Windows 以外では / で始まる POSIX の形も使える。
 予約を入れたらすぐ終わる（待たない）。セッションはそのまま追加の作業をせずにターンを終える。
-ターンが終わって入力待ちが10秒続くと、claude-web-app が /clear を打ち、続けて
+ターンが終わって入力待ちが60秒（人の最後の発言から10分を過ぎていれば10秒）続くと、claude-web-app が /clear を打ち、続けて
 「区切りの /clear が済みました。引き継ぎファイル「<パス>」を読んで、続きから進めてください。」を送る。
 
 - どのセッションかは claude-web-app が接続から決める。pid や sessionId を渡す必要はなく、
@@ -269,14 +269,12 @@ def main(argv=None):
         "readme": f"（--handoff を省き、{primary} が無いか空なので "
         f"{fallback or DEFAULT_HANDOFF_FALLBACK} を使います）",
     }.get(result.get("handoff_source"), "")
-    quiet_until = result.get("quiet_until")
-    if quiet_until:
-        # 人の最後の発言から10分たつまでは区切らない（self_clear.HUMAN_QUIET_SEC）
-        when = f"ターンが終わっても、人の最後の発言から10分たつ {quiet_until} までは待ってから /clear され"
-        cancel_window = "それまでに"
-    else:
-        when = "ターンが終わって入力待ちが10秒続くと /clear され"
-        cancel_window = "ターンを終える前に"
+    # 発火の時点から遡って10分以内に人の発言があれば60秒、無ければ10秒（既定・送る直前に選ぶ・self_clear.grace_for）
+    when = (
+        "ターンが終わって入力待ちが60秒（人の最後の発言から10分を過ぎていれば10秒）"
+        "続くと /clear され"
+    )
+    cancel_window = "ターンを終える前に"
     print(
         f"区切りを予約しました{source_note}"
         f"（{result.get('name') or '名前なし'}・pid {result.get('pid')}・"

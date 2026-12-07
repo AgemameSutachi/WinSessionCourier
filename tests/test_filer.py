@@ -7,12 +7,18 @@
 
 import importlib.util
 import os
+import sys
 import time
 
 import pytest
 
 import filer
 import session_manager as sm
+
+# Windows でしか走らない試験の印（隠し属性を windll で読み書きする・伝言 webapp-b1-a5da の B1）
+WINDOWS_ONLY = pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows でしか走らない（隠し属性を使う）"
+)
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -118,6 +124,7 @@ def test_list_shows_everything_dirs_first(root):
     )
 
 
+@WINDOWS_ONLY
 def test_list_hidden_attribute(root):
     import ctypes
 
@@ -321,6 +328,7 @@ def test_backups_capped_per_root(root, backups, monkeypatch):
     assert len(filer.list_backups(backups, str(root), "c.txt")) == 2
 
 
+@WINDOWS_ONLY
 def test_save_keeps_hidden_attribute_and_leaves_no_temp(root, backups):
     import ctypes
 
@@ -347,6 +355,30 @@ def test_save_failure_leaves_original(root, backups, monkeypatch):
     monkeypatch.undo()
     assert p.read_text(encoding="utf-8") == "original"
     assert sorted(os.listdir(root)) == ["keep.txt"]
+    # 書けなかった保存の控え（今と同じ中身）は残らない
+    assert filer.list_backups(backups, str(root), "keep.txt") == []
+
+
+def test_save_failure_keeps_older_backups(root, backups, monkeypatch):
+    # 書けなかった保存は、前に取った控えを消さない（消すのは今回の分だけ）
+    p = root / "keep.txt"
+    p.write_text("v1", encoding="utf-8")
+    opened = filer.read_file(str(root), "keep.txt")
+    filer.save_file(str(root), "keep.txt", "v2", opened["sha256"], backups)
+    before = filer.list_backups(backups, str(root), "keep.txt")
+    assert len(before) == 1
+    opened = filer.read_file(str(root), "keep.txt")
+
+    def denied(src, dst):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(filer.os, "replace", denied)
+    with pytest.raises(filer.FilerError) as e:
+        filer.save_file(str(root), "keep.txt", "v3", opened["sha256"], backups)
+    monkeypatch.undo()
+    assert e.value.status == 403 and e.value.code == "forbidden"
+    assert filer.list_backups(backups, str(root), "keep.txt") == before
+    assert p.read_text(encoding="utf-8") == "v2"
 
 
 def test_readonly_file_is_not_written(root, backups):
@@ -360,6 +392,8 @@ def test_readonly_file_is_not_written(root, backups):
             filer.save_file(str(root), "ro.txt", "y", opened["sha256"], backups)
         assert e.value.status == 403
         assert p.read_text(encoding="utf-8") == "x"
+        # 控えを書く前に断る（今と同じ中身の控えが残らない）
+        assert filer.list_backups(backups, str(root), "ro.txt") == []
     finally:
         os.chmod(p, 0o666)
 
@@ -824,6 +858,15 @@ def test_page_low_fixes(client):
     assert "viewTheirs()" in html and "読み取り専用で並べて見る" in html  # L11
     assert "memoFocusedAtPress" in html  # L12
     assert '[...document.getElementById("memo").value].length' in html  # L13
+
+
+def test_page_save_as_reloads_list(client):
+    """別名で保存の後、閉じて戻った一覧に新しいファイルが並ぶよう読み直してから開く。"""
+    c, _ = client
+    html = c.get("/files/301").get_data(as_text=True)
+    body = html[html.index("async function saveAs()") :]
+    body = body[: body.index("// --- メモ")]
+    assert body.index("await loadList();") < body.index("await openFile(data.path);")
 
 
 # --- 評価2周目の直し ------------------------------------------------------------

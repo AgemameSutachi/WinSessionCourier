@@ -105,3 +105,28 @@ def test_folder_and_time_helpers(out):
     assert out["display_name"] == ["gamma", "w", "名前"]
     assert out["time_ms"][0] == 5 and out["time_ms"][1] > 0
     assert out["time_ms"][2:] == [None, None]
+
+
+def test_filter_sessions(out):
+    f = out["filter"]
+    # 空・空白だけなら全部（元の並びのまま）
+    assert f["empty"] == [1, 2, 3, 4]
+    assert f["blank"] == [1, 2, 3, 4]
+    # 名前の途中・大文字小文字・全角の英字でも当たる
+    assert f["mid_name"] == [2]
+    assert f["case"] == [4]
+    assert f["fullwidth"] == [4]
+    # 作業フォルダ・作業場・アカウントの表示名・状態の表示名・PID でも当たる
+    assert f["cwd"] == [3]
+    assert f["project_key"] == [2, 4]
+    assert f["account_label"] == [1, 4]
+    assert f["status_label"] == [2]
+    assert f["pid"] == [3]
+    # 空白で区切った語はすべて含む行だけ
+    assert f["and_terms"] == [4]
+    assert f["none"] == []
+    # 管理下の行（作業場あり）は画面に出さない作業フォルダのパスでは当たらない
+    assert f["managed_cwd"] == []
+    # 表示名の関数を渡さなければ状態の表示名では当たらない
+    assert f["no_labels"] == []
+    assert out["filter_untouched"] == [1, 2, 3, 4]

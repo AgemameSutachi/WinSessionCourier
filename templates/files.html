@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>ファイルとメモ（PID {{ pid }}）</title>
+    <title>ファイルとメモ（PID {{ pid }}） - {{ app_name }}</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600&display=swap" rel="stylesheet">
@@ -502,7 +502,7 @@
             // 先頭を省いて見分けの付く後ろを残す（CSS の direction: rtl）。全体は title で読める
             sub.innerHTML = `<bdi>${escapeHtml(data.cwd || "作業フォルダが分かりません")}</bdi>`;
             sub.title = data.cwd || "";
-            document.title = `ファイル（${data.name || PID}）`;
+            document.title = `ファイル（${data.name || PID}） - ` + {{ app_name|tojson }};
             const sel = document.getElementById("root-select");
             if ((data.roots || []).length > 1 || (data.roots || []).some((r) => r.kind !== "cwd")) {
                 sel.style.display = "";
@@ -924,6 +924,8 @@
                     storeDel(oldKey);
                     showToast(`「${name}」として保存しました。`);
                     curPath = folder;
+                    // 閉じて一覧へ戻ったとき、新しいファイルが並ぶように読み直しておく
+                    await loadList();
                     await openFile(data.path);
                     return;
                 }

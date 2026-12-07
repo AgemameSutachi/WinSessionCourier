@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>Claude ログイン更新</title>
+    <title>Claude ログイン更新 - {{ app_name }}</title>
     <style>
         /* セッション管理の画面と同じダークの配色 */
         :root {
@@ -171,6 +171,18 @@
             else { el.classList.add("hidden"); }
         }
 
+        // URL が取れなかった手続きの案内（手続きは開いたまま）。どこで止まったか（stage）で、次の一手を分ける
+        function showUnresolved(info) {
+            const note = info.note ? `（${info.note}）` : "";
+            if (info.stage === "url_timeout") {
+                showMessage(`URL を自動では取り出せませんでした${note}。\n下の画面の写しに URL があれば開いてログインし、貼り付け欄（Paste code）が出ていれば、認証コードを下の欄に貼ってそのまま続けられます。どちらも無ければ「やめる」→「開始」でやり直してください。`, "warn");
+            } else {
+                // 入力待ちの時間切れ・打ち込みの失敗では /login が通っておらず、この画面からは先へ進めない
+                showMessage(`ログインの画面まで進めませんでした${note}。\n下の画面の写しで、何で止まっているかを確かめてください。「やめる」→「開始」でやり直せます。続くなら ${MACHINE_NAME} のアプリのログを見てください。`, "warn");
+            }
+            showScreen(info.screen);
+        }
+
         function renderLogin(login) {
             const box = document.getElementById("login-box");
             const select = document.getElementById("account");
@@ -179,7 +191,7 @@
                 const who = accountRows.length >= 2 && login.account ? `（${escapeHtml(labelOf(login.account))} のログイン）` : "";
                 document.getElementById("url-box").innerHTML = login.url
                     ? `ログイン用の URL${who}（タップして開く）:<br><a href="${escapeHtml(login.url)}" target="_blank" rel="noopener">${escapeHtml(login.url)}</a>`
-                    : `URL を取り出せませんでした${who}。「やめる」を押してから、もう一度「開始」を押してください。`;
+                    : `URL を自動では取り出せませんでした${who}。手続きは開いたままです（下の案内と画面の写しを見てください）。`;
                 if (login.account && accountRows.length >= 2) { select.value = login.account; select.disabled = true; }
             } else {
                 box.classList.add("hidden");
@@ -274,7 +286,10 @@
                 renderAccounts(data.accounts, data.login && data.login.account);
                 renderExpiry(selectedAccount() ? expiryOf(selectedAccount()) : data.expiry);
                 renderLogin(data.login);
-                if (data.login && data.login.active) {
+                if (data.login && data.login.active && !data.login.url && data.login.stage) {
+                    // URL が取れなかった手続き。開始の直後と同じ案内と写しを出す
+                    showUnresolved(data.login);
+                } else if (data.login && data.login.active) {
                     showMessage("前に始めたログインの手続きが開いています。URL が古いと感じたら「やめる」→「開始」でやり直してください。");
                 }
             } catch (e) {
@@ -299,8 +314,7 @@
                 if (data.url) {
                     showMessage("URL を開いてログインし、表示された認証コードを下の欄に貼ってください。");
                 } else {
-                    showMessage("URL を取り出せませんでした。画面の内容を確かめ、「やめる」→「開始」でやり直してください。", "warn");
-                    showScreen(data.screen);
+                    showUnresolved(data);
                 }
             } catch (e) {
                 showMessage(NETWORK_HINT, "bad");

@@ -164,7 +164,7 @@ DEFAULT_WARN_CONTEXT_TOKENS = 150000
 CONTEXT_TAIL_BYTES = 512 * 1024
 
 # 単価（100万トークンあたりの米ドル）: 入力 / 出力 / キャッシュ書込5分 / 書込1時間 / 読出。
-# 出典は使用量モニター（claude-usage-monitor/src/services/pricing.py。公式価格表の逐語値）。
+# 出典は公式の価格表の逐語値（作者の使用量モニターの pricing.py に写したものと同じ）。
 # 単価を変えるときは向こうと揃えること。表に無いモデルは費用 0 で数え、unknown_models に出す
 MODEL_PRICES = {
     "claude-opus-5-5": (4.00, 20.00, 5.00, 8.00, 0.20),

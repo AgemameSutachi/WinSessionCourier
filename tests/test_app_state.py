@@ -23,6 +23,9 @@ import conftest
 ENV_STATE = app_state.ENV_STATE_DIR
 ENV_TRIAL = app_state.ENV_TRIAL
 
+# 本番は Windows。大小を区別しない比べ・\\?\ の接頭など Windows のパスの意味だけを試すもの
+WINDOWS_PATHS = pytest.mark.skipif(os.name != "nt", reason="Windows のパスの意味を試す")
+
 
 def _child_env(**extra):
     """向け先と試しの印を外した環境（extra で足す）。"""
@@ -94,12 +97,14 @@ def test_trial_with_real_dir_stops(monkeypatch, suffix):
         app_state.state_dir()
 
 
+@WINDOWS_PATHS
 def test_sibling_of_real_dir_is_not_real():
     """名前が本物で始まるだけの隣のフォルダ（.claude-web-app-test 等）は本物とみなさない。"""
     assert not app_state.is_real_state_path(app_state.REAL_STATE_DIR + "-test")
     assert app_state.is_real_state_path(app_state.REAL_STATE_DIR.upper())
 
 
+@WINDOWS_PATHS
 def test_long_path_prefix_is_still_real():
     """\\\\?\\ を付けた書き方でも本物とみなす（評価の低1）。"""
     assert app_state.is_real_state_path("\\\\?\\" + app_state.REAL_STATE_DIR)
@@ -166,12 +171,18 @@ def test_subprocess_pytest_loaded_without_dir_stops():
 
 def test_subprocess_trial_with_temp_dir_uses_it(tmp_path):
     target = str(tmp_path / "child_state")
+    # 移行の練習の台本は公開の木に入れないので、無ければ同じ置き場を出す形で数をそろえる
     code = (
-        "import session_manager, send_history, accounts, migration_drill\n"
+        "import session_manager, send_history, accounts\n"
+        "try:\n"
+        "    import migration_drill\n"
+        "    drill_dir = migration_drill.STATE_DIR\n"
+        "except ImportError:\n"
+        "    drill_dir = session_manager.APP_STATE_DIR\n"
         "print(session_manager.APP_STATE_DIR)\n"
         "print(send_history.APP_STATE_DIR)\n"
         "print(accounts.STATE_PATH)\n"
-        "print(migration_drill.STATE_DIR)\n"
+        "print(drill_dir)\n"
         "print(session_manager.TASK_LAUNCH_DIR)\n"
     )
     result = _run(code, _child_env(**{ENV_TRIAL: "1", ENV_STATE: target}))

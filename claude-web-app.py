@@ -11,6 +11,16 @@ import threading
 import time
 import json
 from urllib.parse import urlencode, urlsplit
+
+# 動かせる最低の Python（filer.py の os.path.isjunction が 3.12 から）。
+# 古い版では起動はできても、ファイラーを開いた時に分かりにくい AttributeError で落ちるので、起動の前に止める
+MIN_PYTHON = (3, 12)
+if sys.version_info < MIN_PYTHON:
+    sys.exit(
+        f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} 以上が要ります（いまは {sys.version.split()[0]}）。"
+        "64ビット版の新しい Python で venv を作り直してください（README の「2. 入れる」）"
+    )
+
 from flask import (
     Flask,
     Response,
@@ -23,6 +33,7 @@ from flask import (
 )
 from flask_socketio import SocketIO, emit, join_room, leave_room
 import access_guard
+import app_state
 import chat_feed
 import filer
 import notepad
@@ -56,6 +67,18 @@ for _stream in (sys.stdout, sys.stderr):
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = str(uuid.uuid4())
+
+# 画面の題・起動時の表示に出すアプリの名前（2026-12-03・名前の決め。説明の一言に for Claude Code を添える）。
+# フォルダ名・状態の置き場・環境変数の名前はまだ変えない（別の段取りで替える）
+APP_NAME = "WinSessionCourier"
+APP_TAGLINE = "for Claude Code"
+
+
+@app.context_processor
+def inject_app_name():
+    """どの画面のひな形からも app_name を使えるようにする。"""
+    return {"app_name": APP_NAME}
+
 
 # 接続中のクライアント数。0 のときはセッション一覧の定期配信を止める。
 connected_clients = 0
@@ -189,10 +212,17 @@ DEFAULT_SETTINGS = {
     "auto_clear_mode": auto_clear.DEFAULT_MODE,
     # 子に mod web-app-inbox が入っていれば受け箱で送るか（false なら必ず打鍵。送るたびに読む・再起動は要らない）
     "inbox_enabled": True,
+    # 止める前の /clear（Chrome のタブグループを閉じさせる）を送らない作業場のフォルダ名か名前。
+    # session_manager が止めるたびに読む（再起動は要らない）
+    "stop_clear_skip": [],
+    # 自動の区切りの対象外のプロジェクト（作業場のフォルダ名か名前。auto_clear.exclusions）
+    "auto_clear_skip_projects": [],
+    # 子が自分で頼む区切りを断るプロジェクト（作業場のフォルダ名か名前。self_clear._refuse_if_project_refused）
+    "self_clear_refuse_projects": [],
     # claude のアカウント（accounts.py。置き場の無い1件が本家。空なら本家だけ＝選ぶ画面を出さない）。
     # 呼ぶたびに読む（再起動は要らない）
     "accounts": [],
-    # 割り当てを trial_roles.json の形で書き出す先（claude-session-resumer が読む写し。空なら書かない）
+    # 割り当てを trial_roles.json の形で書き出す先（起こし直しの道具が読む写し。空なら書かない）
     "trial_roles_mirror": "",
     # 写しに書くアカウント（空なら本家以外の唯一のもの）
     "mirror_account": "",
@@ -221,7 +251,7 @@ DEFAULT_SETTINGS = {
     # 週の枠で止まった子を ntfy で人へ1通知らせるか（quota_alert.py・送り先は config/ntfy.ini）: on / off
     "quota_alert_mode": quota_alert.DEFAULT_MODE,
     # 許可待ち・枠切れ・自動で送れなかったことを管理役へ知らせる（liaison.py。受けるたびに読む）。
-    # tool: claude_send.py の絶対パス（空なら知らせない）
+    # tool: notify_tool.py の絶対パス（空なら知らせない）
     "liaison": {
         "tool": "",
         "from": liaison.DEFAULT_FROM,
@@ -471,12 +501,12 @@ socketio = SocketIO(
 _LOGIN_PAGE = """<!doctype html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>claude-web-app（{machine}）</title>
+<title>{app_name}（{machine}）</title>
 <style>body{font-family:sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem}
 h1{font-size:1.4rem;overflow-wrap:anywhere}
 input,button{font-size:1rem;padding:.5rem;width:100%;box-sizing:border-box;margin:.3rem 0}
 .err{color:#b00020}</style></head><body>
-<h1>claude-web-app（{machine}）</h1>
+<h1>{app_name}（{machine}）</h1>
 <p>{message}</p>
 {error}
 {form}
@@ -530,7 +560,8 @@ def _current_path_without_token():
 def _page(message, error="", form="", status=401):
     """入口・断りの画面を作る（中身はすべてエスケープする）。"""
     body = (
-        _LOGIN_PAGE.replace("{machine}", html.escape(machine_name()))
+        _LOGIN_PAGE.replace("{app_name}", html.escape(APP_NAME))
+        .replace("{machine}", html.escape(machine_name()))
         .replace("{message}", html.escape(message))
         .replace("{error}", f'<p class="err">{html.escape(error)}</p>' if error else "")
         .replace("{form}", form)
@@ -1010,6 +1041,48 @@ def resolve_location(location):
             "label": f"{location}/",
         }
     return None
+
+
+def setup_warnings(settings):
+    """起動の表示に出す、入れたばかりの機械でつまずきやすい設定の抜けを並べる。
+
+    置き場の未設定・指す先の無い置き場・一時フォルダの親（project_root）の無さ・claude の見つからなさ。
+    どれも起動は止めない（画面を開いてから直せるように）。
+    """
+    warnings = []
+    for label, path in (
+        ("developing_dir", DEVELOPING_DIR),
+        ("working_dir", WORKING_DIR),
+    ):
+        if not path:
+            warnings.append(
+                f"{label} が未設定です（{SETTINGS_FILE} に書くまで、その置き場の"
+                "プロジェクトは一覧に出ず、作成・移動もできません。README の「4. 設定を書く」）"
+            )
+        elif not os.path.isdir(path):
+            warnings.append(
+                f"{label} のフォルダがありません: {path}"
+                f"（フォルダを作るか、{SETTINGS_FILE} の値を直して起動し直してください）"
+            )
+    # developing_dir が無いときは上で知らせ済み（一時フォルダの親もそこから組むので重ねない）。
+    # 既定の値のままなら黙る（README の手順で別の名前に入れた機械では必ず当たり、最小の設定で
+    # 警告が消えなくなるため。一時フォルダの置き場は使いたい人が project_root を書く・README の「プロジェクトの置き場」）
+    root_key = settings.get("project_root", DEFAULT_SETTINGS["project_root"])
+    if (
+        DEVELOPING_DIR
+        and os.path.isdir(DEVELOPING_DIR)
+        and root_key != DEFAULT_SETTINGS["project_root"]
+        and not resolve_location("temp")
+    ):
+        warnings.append(
+            f"project_root の {root_key!r} が指すフォルダがありません（一時フォルダの置き場は出ません。"
+            "developing_dir の下の実在するフォルダを developing/<フォルダ名> の形で書く）"
+        )
+    try:
+        sm.resolve_claude_exe(settings.get("claude_exe"))
+    except sm.SessionError as e:
+        warnings.append(f"{e}（セッションを起こせません）")
+    return warnings
 
 
 def get_location_labels():
@@ -2622,7 +2695,7 @@ def reconfigure_blockers(session):
             "account_mismatch",
             f"割り当て（{expected}）と違うアカウント（{running}）で動いているため、同じ会話の続きを起こせません。"
             "開始し直すと割り当てのアカウントの置き場にある会話（古い写しのことがある）から続くので、"
-            "新しい会話で開始するか、割り当てが正しいかを管理役に確かめてください",
+            "新しい会話で開始するか、割り当てが正しいかをプロジェクトの ▶ で開く「セッションを開始」の「アカウントを移す…」で確かめてください",
         )
     pid = str(session.get("pid"))
     try:
@@ -3896,6 +3969,11 @@ def auto_clear_loop():
     誰も見ていないときも回す。設定 auto_clear_mode が off なら何もしない、
     dry_run なら当たりを記録するだけ。
     """
+    # 最初の見回りまでの間も、設定（区切りの対象外のプロジェクト等）で画面・起こし直しを判定する
+    try:
+        auto.config = auto_clear.config_from(load_settings())
+    except Exception as e:
+        safe_console.say(f"Error loading auto clear config: {e}", flush=True)
     while True:
         socketio.sleep(auto_clear.POLL_SEC)
         try:
@@ -4280,7 +4358,7 @@ def api_start_session():
 
 # 起動の要求を「起こす前の検証」で断ったと分かる文（400 の error に含まれる）。
 # 起こした後のエラー（時間切れ・別のセッションで起きた等）も 400 で返るため、外の道具
-# （claude-session-resumer）はこの文で「起こしていない＝別の開き方へ戻してよい」を見分ける。
+# （起こし直しの道具）はこの文で「起こしていない＝別の開き方へ戻してよい」を見分ける。
 # 文を変えたら tests/test_integration_spec.py が出どころとの食い違いを知らせる
 PRE_LAUNCH_REFUSALS = (
     "指定が不正",
@@ -4318,7 +4396,7 @@ INTEGRATION_SPEC_VERSION = 2
 def integration_spec():
     """外の道具が本アプリから写している仕様（台帳・置き場・起動の選択肢・断り文）を返す。
 
-    claude-session-resumer はこれらを自分のコードに写して持っている。ここから読めば、
+    起こし直しの道具はこれらを自分のコードに写して持っている。ここから読めば、
     本アプリが変わっても写しを直さずに済む（第2段で共有のモジュールへ寄せるまでのつなぎ）。
     置き場は起動時に読んだ値（設定ファイルを書き換えても再起動まではこちらが正しい）。
     """
@@ -4387,7 +4465,7 @@ def integration_spec():
 
 @app.route("/api/integration/spec")
 def api_integration_spec():
-    """外の道具（claude-session-resumer）が写している仕様を JSON で返す（読むだけ）。"""
+    """外の道具（起こし直しの道具）が写している仕様を JSON で返す（読むだけ）。"""
     return jsonify(integration_spec())
 
 
@@ -4543,7 +4621,7 @@ accounts.set_role_resolver(find_role_folders)
 def _mirror_warning(result):
     """割り当ての結果から、写し（trial_roles.json）を書けなかった警告の文（無ければ None）。"""
     error = (result or {}).get("mirror", {}).get("error")
-    return f"claude-session-resumer 用の trial_roles.json: {error}" if error else None
+    return f"起こし直しの道具用の trial_roles.json: {error}" if error else None
 
 
 def _sessions_in(path):
@@ -4948,7 +5026,13 @@ def stop_session_request(pid):
         return 500, {"ok": False, "error": f"セッションを終了できませんでした: {e}"}
 
     print(f"[Session] Stopped pid={pid} (forced={result['forced']})", flush=True)
-    return 200, {"ok": True, "pid": pid, "forced": result["forced"]}
+    # clear: 止める前の /clear の結果（cleared / not_chrome / skipped / failed: …）
+    return 200, {
+        "ok": True,
+        "pid": pid,
+        "forced": result["forced"],
+        "clear": result.get("clear"),
+    }
 
 
 @socketio.on("stop_session")
@@ -4965,7 +5049,7 @@ def handle_stop_session(message):
 def api_stop_session(pid):
     """稼働中の claude セッションを終了させる（Socket.IO の stop_session と同じ処理）。
 
-    応答: 200 ``{"ok": true, "pid", "forced"}`` / 400 稼働中の claude セッションでない・
+    応答: 200 ``{"ok": true, "pid", "forced", "clear"}`` / 400 稼働中の claude セッションでない・
     終了できない（権限不足など）/ 500 想定外のエラー
     """
     status, body = stop_session_request(pid)
@@ -4987,6 +5071,26 @@ def handle_restart_system():
 
     # プロセスの置換による自己再起動
     os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+def state_dir_line():
+    """起動の案内に出す状態の置き場の1行。
+
+    向け先（CLAUDE_WEB_APP_STATE_DIR）で本物の置き場の外を指しているときは、そう書き添える
+    （本番で向け先が残っていると台帳・送った履歴が別の所へ書かれ、一覧が空に見えるため・server.log で気づけるように）。
+    """
+    path = sm.APP_STATE_DIR
+    try:
+        real = app_state.is_real_state_path(path)
+    except (OSError, ValueError):
+        # 比べられなくても起動は止めない（パスだけを出す）
+        return path
+    if real:
+        return path
+    return (
+        f"{path}（{app_state.ENV_STATE_DIR} で向け直し中。"
+        f"本物の置き場 {app_state.REAL_STATE_DIR} ではありません）"
+    )
 
 
 if __name__ == "__main__":
@@ -5043,8 +5147,9 @@ if __name__ == "__main__":
     host = settings.get("host", DEFAULT_SETTINGS["host"])
     port = settings.get("port", DEFAULT_SETTINGS["port"])
     print("\n" + "=" * 80)
-    print(" [Claude Code Session Manager] Server Started!")
+    print(f" [{APP_NAME} {APP_TAGLINE}] Server Started!")
     print(f" Settings File: {SETTINGS_FILE}")
+    print(f" State Dir: {state_dir_line()}")
     print(f" Machine: {machine_name(settings)}  Listen: {host}:{port}")
     print(f" Projects: {DEVELOPING_DIR} / {WORKING_DIR}")
     print(
@@ -5080,17 +5185,8 @@ if __name__ == "__main__":
             f" [注意] machine_send.sources に広い範囲があります: {[str(n) for n in broad]}。"
             "この範囲の接続元は画面もほかの API も使えません（送り手の機械を1台ずつ /32 で書く）"
         )
-    for label, path in (
-        ("developing_dir", DEVELOPING_DIR),
-        ("working_dir", WORKING_DIR),
-    ):
-        if not path:
-            print(
-                f" [警告] {label} が未設定です（{SETTINGS_FILE} に書くまで、その置き場の"
-                "プロジェクトは一覧に出ず、作成・移動もできません。README の「設定」）"
-            )
-        elif not os.path.isdir(path):
-            print(f" [警告] {label} のフォルダがありません: {path}")
+    for warning in setup_warnings(settings):
+        print(f" [警告] {warning}")
     print("=" * 80 + "\n")
 
     # 標準スレッドベースでWebサーバーを起動

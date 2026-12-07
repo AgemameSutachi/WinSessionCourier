@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <!-- スマホ画面でのズーム抑止と最適な描画幅設定 -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>Claude Code セッション管理</title>
+    <title>{{ app_name }}</title>
 
     <!-- Google Fonts (Outfit) -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -54,7 +54,8 @@
         }
 
         .app-title { font-size: 0.95rem; font-weight: 600; }
-        .app-title span { color: var(--accent-color); }
+        /* 狭い幅で折れるときは「セッション管理」を語の途中で切らずに丸ごと次の行へ送る */
+        .app-title span { color: var(--accent-color); display: inline-block; }
 
         .header-tools { display: flex; align-items: center; gap: 6px; }
 
@@ -64,6 +65,9 @@
             display: flex;
             align-items: center;
             gap: 4px;
+            /* 表示名が長くなって狭い幅で「接続中」が1字ずつ縦に折れたため、折らずに題の側を折る */
+            white-space: nowrap;
+            flex-shrink: 0;
         }
 
         .status-dot {
@@ -230,6 +234,10 @@
         .acct-limit .hot { color: #f87171; font-weight: 600; }
 
         /* 並べ替え・グループの選択（スマホ幅でも折り返して収まるように） */
+        .session-search { display: flex; align-items: center; gap: 5px; margin: 0 2px 6px; }
+        .session-search .pj-input { flex: 1; min-width: 0; padding: 6px 8px; font-size: 16px; }
+        .session-search input[type="search"]::-webkit-search-cancel-button { display: none; }
+        .session-search .util-btn { padding: 4px 9px; }
         .order-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 0 2px 8px; font-size: 0.7rem; color: var(--muted-color); }
         .order-bar .pj-select { flex: 0 1 auto; padding: 3px 4px; font-size: 0.7rem; min-width: 0; max-width: 100%; }
         .order-bar .util-btn { padding: 3px 8px; font-size: 0.72rem; }
@@ -493,7 +501,7 @@
 </head>
 <body>
     <header>
-        <div class="app-title">Claude Code <span>セッション管理</span></div>
+        <div class="app-title" title="{{ app_name }} for Claude Code">{{ app_name }} <span>セッション管理</span></div>
         <div class="header-tools">
             <div class="status-badge"><span class="status-dot"></span><span id="conn-text">接続中</span></div>
             <a class="util-btn" href="/history" title="送った履歴（起動・/clear・本文・一斉指示）" aria-label="送った履歴" style="text-decoration:none;">📜</a>
@@ -510,6 +518,14 @@
         </div>
 
         <div id="usage-summary" class="usage-summary" style="display: none;"></div>
+        <div class="session-search">
+            <input type="search" id="session-search" class="pj-input" placeholder="名前・作業場・アカウントで絞り込み"
+                   aria-label="セッションを絞り込む（中間一致・空白で区切ると全部を含むもの）"
+                   title="名前・作業場・アカウント・状態・PID の一部で絞り込みます。空白で区切ると全部を含むものだけ残ります" autocomplete="off"
+                   enterkeyhint="search" oninput="onSessionSearchInput()" onkeydown="if (event.key === 'Escape') clearSessionSearch()">
+            <button type="button" class="util-btn" id="session-search-clear" onclick="clearSessionSearch()"
+                    title="検索を消す" aria-label="検索を消す" style="visibility: hidden;">✕</button>
+        </div>
         <div class="order-bar" id="session-order-bar">
             <!-- 360px で1行に収めるため字は短く、言葉は title と aria-label で補う -->
             <select id="order-key" class="pj-select" aria-label="並べ替えの順" title="並べ替えの順" onchange="changeSessionOrder()">
@@ -523,10 +539,10 @@
             </select>
             <button type="button" class="util-btn" id="order-dir" onclick="toggleSessionOrderDir()" title="並びの向きを逆にする" aria-label="並びの向きを逆にする">↓</button>
             <select id="order-group" class="pj-select" aria-label="グループ分け" title="グループ分け" onchange="changeSessionOrder()">
-                <option value="none" title="グループに分けない">組なし</option>
+                <option value="none" title="グループに分けない">分けない</option>
                 <option value="status" title="状態ごとに分ける">状態別</option>
                 <option value="folder" title="フォルダごとに分ける">フォルダ別</option>
-                <option value="account" title="アカウントごとに分ける">アカ別</option>
+                <option value="account" title="アカウントごとに分ける">アカウント別</option>
             </select>
             <label title="対応待ちの行を先頭に置く"><input type="checkbox" id="order-attention" aria-label="対応待ちの行を先頭に置く" onchange="changeSessionOrder()" checked>対応待ち↑</label>
         </div>
@@ -1290,6 +1306,34 @@
             }
             return groups.map(g => ({ key: g.key, label: g.label, items: g.items }));
         }
+
+        // 検索の字を比べやすい形に（全角英数・半角カナの揺れを NFKC で寄せ、大文字小文字を区別しない）
+        function normalizeSearchText(text) {
+            const s = String(text === null || text === undefined ? "" : text);
+            return (s.normalize ? s.normalize("NFKC") : s).toLowerCase();
+        }
+
+        // 検索の対象の字（表示名・名前・作業場・アカウント・状態・PID）。作業フォルダのパスは
+        // 画面に出す管理外の行だけ（管理下の行の長いパスで、どれにも当たってしまうのを避ける）
+        function sessionSearchText(s, labels) {
+            const l = labels || {};
+            return [
+                sessionDisplayName(s), s.name, s.project_key, s.project_key ? "" : s.cwd,
+                s.account, s.account && l.account ? l.account(s.account) : "",
+                s.status, s.status && l.status ? l.status(s.status) : "",
+                s.pid,
+            ].map(normalizeSearchText).join("\n");
+        }
+
+        // 中間一致で絞る。空白で区切った語はすべて含む行だけ残す（空なら全部）。元の並びは変えない
+        function filterSessions(list, query, labels) {
+            const terms = normalizeSearchText(query).split(/\s+/).filter(Boolean);
+            if (!terms.length) return list.slice();
+            return list.filter(s => {
+                const text = sessionSearchText(s, labels);
+                return terms.every(t => text.includes(t));
+            });
+        }
         // --- session-order: end ---
 
         // 並べ替え・グループの選択は端末に覚える（読み書きできなくても一覧は出す）
@@ -1372,13 +1416,33 @@
             return `<div class="session-meta">最後の入力 ${when(user)} ・ 最後の応答 ${when(reply)}</div>`;
         }
 
+        // 一覧の検索欄の字（端末には覚えない＝開き直すと全部が出る）
+        function sessionSearchQuery() {
+            const el = document.getElementById("session-search");
+            return el ? (el.value || "") : "";
+        }
+
+        function onSessionSearchInput() {
+            const clear = document.getElementById("session-search-clear");
+            if (clear) clear.style.visibility = sessionSearchQuery().trim() ? "visible" : "hidden";
+            renderSessions();
+        }
+
+        function clearSessionSearch() {
+            const el = document.getElementById("session-search");
+            if (!el) return;
+            el.value = "";
+            onSessionSearchInput();
+            el.focus();
+        }
+
         function renderSessions() {
             const container = document.getElementById("sessions-container");
             const waitingCount = sessions.filter(s => s.attention).length;
             document.getElementById("session-count").innerText =
                 waitingCount ? `${sessions.length} 件（対応待ち ${waitingCount}）` : `${sessions.length} 件`;
             // タブの題名にも待ちの件数を出す（別のタブを見ていても気づけるように）
-            document.title = (waitingCount ? `(${waitingCount}) ` : "") + "Claude Code セッション管理";
+            document.title = (waitingCount ? `(${waitingCount}) ` : "") + {{ app_name|tojson }};
             renderUsageSummary();
 
             if (sessions.length === 0) {
@@ -1390,10 +1454,22 @@
                 return;
             }
 
+            const labels = { status: st => STATUS_LABELS[st], account: accountLabel };
+            const query = sessionSearchQuery();
+            const shown = filterSessions(sessions, query, labels);
+            if (query.trim()) {
+                document.getElementById("session-count").innerText =
+                    `${shown.length} / ${sessions.length} 件` + (waitingCount ? `（対応待ち ${waitingCount}）` : "");
+            }
+            if (shown.length === 0) {
+                container.innerHTML = `<div class="empty-box">「${escapeHtml(query.trim())}」に当たるセッションはありません。</div>`;
+                return;
+            }
+
             const groups = groupSessions(
-                sortSessions(sessions, sessionOrder),
+                sortSessions(shown, sessionOrder),
                 sessionOrder.group,
-                { status: st => STATUS_LABELS[st], account: accountLabel },
+                labels,
             );
             container.innerHTML = groups.map(g =>
                 (g.label ? `<div class="session-group-head">${escapeHtml(g.label)}<span class="count">${g.items.length} 件</span></div>` : "") +
@@ -1477,6 +1553,18 @@
         function stopSession(pid, name) {
             if (!confirm(`セッション「${name || pid}」を終了しますか？\n実行中の作業は中断されます。`)) return;
             socket.emit("stop_session", { pid: Number(pid) });
+            // Chrome でページを開いた会話は、先に /clear を送ってタブのまとまりを閉じてから止める（README 5.32節）
+            showToast("終了しています…（Chrome でページを開いた会話は、先にタブを閉じさせるため1〜3分ほどかかります）", 180000);
+        }
+
+        // 止める前の /clear の結果（clear）を平文で添える
+        function stopClearNote(clear) {
+            if (clear === "closed") return "Chrome のタブを閉じるよう頼み、答え終えてから止めました。";
+            if (clear === "skipped") return "Chrome のタブは設定により残しています。";
+            if (clear && clear.startsWith("failed")) {
+                return "Chrome のタブのまとまりは閉じられませんでした（作業中・許可待ちなど）。残っていれば手で閉じてください。";
+            }
+            return "";
         }
 
         socket.on("session_stop_result", (msg) => {
@@ -1484,7 +1572,7 @@
                 showToast(msg.error || "セッションを終了できませんでした。");
                 return;
             }
-            showToast(`セッション（PID ${msg.pid}）を終了しました。`);
+            showToast(`セッション（PID ${msg.pid}）を終了しました。${stopClearNote(msg.clear)}`);
         });
 
         /* ---- 会話の末尾を読む（GET /api/sessions/<pid>/tail。会話記録を読むだけ） ---- */
@@ -2573,6 +2661,14 @@
             if (msg.locations) projectLocations = msg.locations;
             renderParentList();
             renderCreatedProjectsShortcut();
+            // 新規作成の窓を開いた後に置き場が届いたら、作れない置き場を選んだままにしない
+            if (document.getElementById("create-modal").style.display === "flex") {
+                if (!projectLocations.some(l => l.can_create && l.id === selectedCreateLocation)) {
+                    selectedCreateLocation = defaultCreateLocation();
+                }
+                renderLocationButtons("create-location-group", true, selectedCreateLocation, "selectCreateLocation");
+                updateCreateParentLabel();
+            }
         });
 
         socket.on("project_missing", (msg) => {
@@ -2609,6 +2705,9 @@
         }
 
         function renderCreatedProjectsShortcut() {
+            // 一時フォルダの置き場が無い機械（project_root の指す先が無い）では、行ごと隠す
+            const hasTemp = projectLocations.some(l => l.id === "temp");
+            document.getElementById("created-projects-shortcut").style.display = hasTemp ? "" : "none";
             const root = parentProjects.find(p => p.value === projectRootKey);
             document.getElementById("created-projects-meta").innerText =
                 projectRootKey ? `${projectRootKey}/projects/` : "作成先が未設定です";
@@ -2765,6 +2864,12 @@
             `).join("");
         }
 
+        function defaultCreateLocation() {
+            const creatable = projectLocations.filter(loc => loc.can_create);
+            if (creatable.length === 0 || creatable.some(loc => loc.id === "temp")) return "temp";
+            return creatable[0].id;
+        }
+
         function selectCreateLocation(locationId) {
             selectedCreateLocation = locationId;
             renderLocationButtons("create-location-group", true, selectedCreateLocation, "selectCreateLocation");
@@ -2867,8 +2972,9 @@
             document.getElementById("create-name").value = "";
             document.getElementById("create-name").placeholder = "入力すると自動で決まります";
             document.getElementById("create-chat").value = "";
-            // 作成先は毎回「一時フォルダ」から選び直す（前回の選択を引きずらせない）
-            selectedCreateLocation = "temp";
+            // 作成先は毎回「一時フォルダ」から選び直す（前回の選択を引きずらせない）。
+            // 一時フォルダの置き場が無い機械（project_root が既定のまま）では、作れる置き場の先頭にする
+            selectedCreateLocation = defaultCreateLocation();
             renderLocationButtons("create-location-group", true, selectedCreateLocation, "selectCreateLocation");
             updateCreateParentLabel();
             renderLaunchOptions("create");

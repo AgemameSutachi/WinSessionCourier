@@ -603,23 +603,117 @@ class TestRequest(_TempDir):
         self.assertIn(self.handoff, str(cm.exception))
         self.assertIn("ターンを終えれば", str(cm.exception))
 
-    def test_quiet_until_from_last_human(self):
-        # 人の最後の発言から10分たつ時刻を予約に置き、待ちの上限はそれより後へ延ばす
-        spoke = time.time() - 120
-        with mock.patch.object(sc, "last_human_epoch", return_value=spoke):
-            reservation = self._request(self._state(), wait_sec=60)
-        stored = sc._pending["4242"]
-        self.assertAlmostEqual(
-            stored["quiet_until_epoch"], spoke + sc.HUMAN_QUIET_SEC, places=3
+    def _refuse_settings(self, names):
+        """設定ファイル（一時）に self_clear_refuse_projects を書き、区切りの道に読ませる。"""
+        path = os.path.join(self.tmp.name, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"self_clear_refuse_projects": names}, f, ensure_ascii=False)
+        patcher = mock.patch.object(sc, "SETTINGS_FILE", path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(sc.reset_settings_cache)
+        sc.reset_settings_cache()
+
+    def _log_rows(self):
+        if not os.path.exists(sc.RESULT_LOG):
+            return []
+        with open(sc.RESULT_LOG, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_refused_project_is_refused_and_logged(self):
+        # 設定に載った作業場（フォルダ名・大小を問わない）は、子が自分で頼む区切りを断る（依頼 9358567adc00）
+        self._refuse_settings(["Stock_Child"])
+        state = self._state(cwd="C:/work/stock_child", name="stock_child")
+        with self.assertRaises(sc.SelfClearError) as cm:
+            self._request(state)
+        self.assertEqual(
+            (cm.exception.code, cm.exception.status), ("refused_project", 403)
         )
-        self.assertIsNotNone(reservation["quiet_until"])
-        self.assertGreaterEqual(
-            stored["deadline_epoch"],
-            spoke + sc.HUMAN_QUIET_SEC + sc.HUMAN_QUIET_GRACE_SEC - 0.01,
+        self.assertIn("作業を続けて", str(cm.exception))
+        self.assertIn("自動の要約に任せて", str(cm.exception))
+        self.assertEqual(sc.status()["pending"], [])
+        rows = self._log_rows()
+        self.assertEqual([r["outcome"] for r in rows], ["refused"])
+        self.assertEqual(rows[0]["name"], "stock_child")
+        self.assertEqual(rows[0]["session_id"], "sess-a")
+        self.assertFalse(rows[0]["auto"])
+        self.assertEqual(rows[0]["requested_at"][:10], rows[0]["finished_at"][:10])
+        # 断った回は数えられる（日ごと）＝2回目も記録に載る
+        with self.assertRaises(sc.SelfClearError):
+            self._request(state)
+        self.assertEqual(
+            [r["outcome"] for r in self._log_rows()], ["refused", "refused"]
         )
 
-    def test_quiet_until_read_from_transcript(self):
-        # 差し替えずに、会話記録の人の発言（UTC の Z つき）から quiet_until を決める
+    def test_refuse_matches_name_only_too(self):
+        # 名前だけが当たっても断る（自動の区切りの除外と同じ当て方）
+        self._refuse_settings(["stock_child"])
+        self.assertEqual(
+            self._code(self._state(cwd="C:/work/other", name="Stock_Child")),
+            ("refused_project", 403),
+        )
+
+    def test_other_projects_still_reserve(self):
+        # 載っていない子は今までどおり予約できる
+        self._refuse_settings(["stock_child"])
+        self.assertEqual(self._request(self._state())["pid"], 4242)
+        self.assertEqual(self._log_rows(), [])
+
+    def test_app_requested_clear_is_not_refused(self):
+        # 本アプリが頼んだ自動の区切りへの応え（印がある）は断らない
+        self._refuse_settings(["stock_child"])
+        sc.expect_auto(4242, "sess-a", time.time() + 600)
+        state = self._state(cwd="C:/work/stock_child")
+        self.assertTrue(self._request(state)["auto"])
+        # その予約が生きている間に子が重ねて打つと、断りではなく「前の予約で区切られる」を返す
+        self.assertEqual(self._code(state), ("already_reserved", 409))
+
+    def test_refuse_projects_setting_shapes(self):
+        self.assertEqual(sc.text_config({})["refuse_projects"], ())
+        cfg = sc.text_config({"self_clear_refuse_projects": "stock_child"})
+        self.assertEqual(cfg["refuse_projects"], ())
+        self.assertTrue(any("self_clear_refuse_projects" in w for w in cfg["warnings"]))
+        self.assertEqual(
+            sc.text_config({"self_clear_refuse_projects": [" B ", "a", 3, "", "b"]})[
+                "refuse_projects"
+            ],
+            ("a", "b"),
+        )
+
+    def _recent_human(self):
+        """発火のときと同じ窓で、人の最後の発言の時刻を引く。"""
+        return sc.last_human_epoch(
+            "sess-a",
+            pid=4242,
+            since=time.time() - sc.RECENT_HUMAN_WINDOW_SEC,
+            until=time.time(),
+        )
+
+    def test_reservation_does_not_wait_for_human(self):
+        # 人の発言の直後でも、予約のときには待ちを入れない（発火のときに猶予を選ぶ・依頼 e15c9ec5be35）
+        before = time.time()
+        # 会話記録と画面の送信の両方に、2分前の人の発言を本当に書いておく
+        self.append(
+            "sess-a",
+            dict(
+                _prompt("やって", {"kind": "human"}),
+                timestamp=datetime.datetime.fromtimestamp(
+                    before - 120, datetime.timezone.utc
+                ).isoformat(),
+            ),
+        )
+        self._history(4242, before - 120)
+        self.assertIsNotNone(self._recent_human())
+        reservation = self._request(self._state(), wait_sec=60)
+        self.assertNotIn("quiet_until", reservation)
+        self.assertNotIn("quiet_until_epoch", sc._pending["4242"])
+        self.assertLess(sc._pending["4242"]["deadline_epoch"], before + 61)
+        # 猶予と人の発言の時刻は発火のときに入る
+        self.assertIsNone(reservation["grace_sec"])
+        self.assertIsNone(reservation["last_human_at"])
+
+    def test_last_human_read_from_transcript(self):
+        # 差し替えずに、会話記録の人の発言（UTC の Z つき）から人の最後の発言を引く
         spoke = time.time() - 90
         iso = datetime.datetime.fromtimestamp(spoke, datetime.timezone.utc).isoformat()
         self.append(
@@ -630,23 +724,68 @@ class TestRequest(_TempDir):
                 timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             ),
         )
-        self._request(self._state(), wait_sec=60)
-        self.assertAlmostEqual(
-            sc._pending["4242"]["quiet_until_epoch"],
-            spoke + sc.HUMAN_QUIET_SEC,
-            delta=0.01,
-        )
+        self.assertAlmostEqual(self._recent_human(), spoke, delta=0.01)
 
-    def test_no_quiet_wait_when_human_spoke_long_ago(self):
-        for spoke in (None, time.time() - sc.HUMAN_QUIET_SEC - 5):
-            with self.subTest(spoke=spoke):
-                sc._pending.clear()
-                before = time.time()
-                with mock.patch.object(sc, "last_human_epoch", return_value=spoke):
-                    reservation = self._request(self._state(), wait_sec=600)
-                self.assertIsNone(reservation["quiet_until"])
-                # 待ちの上限は頼まれた長さのまま
-                self.assertLess(sc._pending["4242"]["deadline_epoch"], before + 601)
+    def _history(self, pid, epoch, source="screen", target=None):
+        entry = {
+            "ts": datetime.datetime.fromtimestamp(epoch)
+            .astimezone()
+            .isoformat(timespec="seconds"),
+            "kind": "text",
+            "ok": True,
+            "target": target if target is not None else {"pid": pid, "name": "child"},
+            "text": "画面から",
+            "source": source,
+        }
+        with open(send_history.HISTORY_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def test_last_human_from_screen_send(self):
+        # 5002 の画面から人が送った文（会話記録では plugin）も人の発言に数える（2026-11-16 別の役）
+        spoke = time.time() - 120
+        self._history(4242, spoke)
+        self.assertAlmostEqual(self._recent_human(), int(spoke), delta=1)
+
+    def test_last_human_ignores_machine_sends(self):
+        # 管理役・道具の送信・一斉指示・別の pid への画面の送信は数えない
+        now = time.time()
+        self._history(4242, now - 60, source="api")
+        self._history(4242, now - 60, source="machine:mail-follower")
+        self._history(4242, now - 60, target=["child", "other"])
+        self._history(9999, now - 60)
+        self.assertIsNone(self._recent_human())
+
+    def test_last_human_from_previous_conversation(self):
+        # /clear の前の会話（同じフォルダの別の記録）に載った人の発言も数える
+        spoke = time.time() - 200
+        self.append(
+            "sess-before",
+            dict(
+                _prompt("見ておいて", {"kind": "human"}),
+                timestamp=datetime.datetime.fromtimestamp(
+                    spoke, datetime.timezone.utc
+                ).isoformat(),
+            ),
+        )
+        self.assertAlmostEqual(self._recent_human(), spoke, delta=0.01)
+
+    def test_screen_sends_are_reread_when_history_changes(self):
+        # 覚えた画面の送信は、送った履歴が書き足されたら読み直す
+        self.assertEqual(sc.screen_send_epochs(4242), [])
+        self._history(4242, 1_800_000_000)
+        self.assertEqual(sc.screen_send_epochs(4242), [1_800_000_000.0])
+        self._history(4242, 1_800_000_100)
+        self.assertEqual(len(sc.screen_send_epochs(4242)), 2)
+        self.assertEqual(sc.screen_send_epochs("4242"), sc.screen_send_epochs(4242))
+        self.assertEqual(sc.screen_send_epochs(None), [])
+
+    def test_deadline_is_requested_wait(self):
+        # 人の発言が30秒前にあっても、待ちの上限は頼まれた長さのまま（人の発言で延ばさない）
+        before = time.time()
+        self._history(4242, before - 30)
+        self._request(self._state(), wait_sec=600)
+        self.assertLess(sc._pending["4242"]["deadline_epoch"], before + 601)
+        self.assertGreaterEqual(sc._pending["4242"]["deadline_epoch"], before + 600)
 
     def test_missing_handoff(self):
         code, status = self._code(
@@ -989,20 +1128,63 @@ class TestWatch(_TempDir):
         self.assertEqual(send.call_count, 1)
         self.assertGreaterEqual(clock.now, 20 + sc.IDLE_STABLE_SEC)
 
-    def _run_quiet(self, quiet_until, on_tick=None, send=None, state=None):
-        """入力待ちのまま、人の発言から10分たつ時刻（偽の時計で quiet_until）を置いて見張る。"""
+    # --- 送る直前の猶予の2段（2026-11-16・依頼 e15c9ec5be35）---------------------
+
+    # 偽の時計の始まり（会話記録の時刻と、ファイルの更新時刻と比べるため、本物の今にする）
+    GRACE_BASE = float(int(time.time()))
+
+    @staticmethod
+    def _iso(epoch):
+        return (
+            datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+    def _timed(self, record, epoch):
+        record["timestamp"] = self._iso(epoch)
+        return record
+
+    def _screen_send(self, pid, epoch, source="screen"):
+        """送った履歴（一時）に、画面（または api 等）からの送信を1件書く。"""
+        entry = {
+            "ts": datetime.datetime.fromtimestamp(epoch)
+            .astimezone()
+            .isoformat(timespec="seconds"),
+            "kind": "text",
+            "ok": True,
+            "target": {"pid": pid, "name": "child", "session_id": "sess-a"},
+            "text": "画面から",
+            "source": source,
+        }
+        with open(send_history.HISTORY_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _run_grace(self, states=None, on_tick=None, reservation_extra=None):
+        """偽の時計を GRACE_BASE から始めて見張る。states は経過秒 → 状態（省くと入力待ちのまま）。"""
         clock = FakeClock()
+        clock.now = self.GRACE_BASE
         reservation = self._reservation()
-        reservation["quiet_until_epoch"] = quiet_until
-        reservation["deadline_epoch"] = quiet_until + sc.HUMAN_QUIET_GRACE_SEC
-        send = send or mock.Mock(
+        reservation["deadline_epoch"] = self.GRACE_BASE + 1800
+        reservation.update(
+            {
+                "idle_stable_sec": sc.IDLE_STABLE_SEC,
+                "grace_recent_human_sec": sc.GRACE_RECENT_HUMAN_SEC,
+                "recent_human_window_sec": sc.RECENT_HUMAN_WINDOW_SEC,
+                "grace_sec": None,
+                "last_human_at": None,
+            }
+        )
+        reservation.update(reservation_extra or {})
+        send = mock.Mock(
             return_value={"session_id_before": "sess-a", "session_id_after": "sess-b"}
         )
 
         def read_state(pid):
+            elapsed = clock.now - self.GRACE_BASE
             if on_tick:
-                on_tick(clock.now)
-            return state() if state else self._st("idle")
+                on_tick(elapsed)
+            return states(elapsed) if states else self._st("idle")
 
         with mock.patch.object(
             sm, "_read_state", side_effect=read_state
@@ -1014,54 +1196,321 @@ class TestWatch(_TempDir):
             sm, "send_to_session", send
         ):
             entry = sc._watch(reservation, sleep=clock.sleep, clock=clock.time)
-        return entry, send, clock
+        return entry, send, clock.now - self.GRACE_BASE
 
-    def test_waits_until_human_quiet(self):
-        # 入力待ちが続いていても、人の発言から10分たつまでは送らない
-        entry, send, clock = self._run_quiet(400)
-        self.assertEqual(entry["outcome"], "done")
-        self.assertEqual(send.call_count, 1)
-        self.assertGreaterEqual(clock.now, 400)
-        self.assertLess(clock.now, 400 + sc.IDLE_STABLE_SEC)
-
-    def test_human_speaks_while_waiting_for_quiet(self):
-        # 待っている間に人が話したら送らずに取りやめる（人と話している最中に区切らない）
-        def on_tick(now):
-            if now == 200:
-                self.append("sess-a", _prompt("まだ話している", {"kind": "human"}))
-
-        entry, send, _ = self._run_quiet(400, on_tick=on_tick)
-        self.assertEqual(entry["outcome"], "superseded")
-        send.assert_not_called()
-
-    def test_queued_human_while_waiting_for_quiet(self):
-        # ターンの途中に吸い込まれた人の発言（attachment）でも取りやめる
-        def on_tick(now):
-            if now == 200:
-                self.append("sess-a", _queued("追い足し", {"kind": "human"}))
-
-        entry, send, _ = self._run_quiet(400, on_tick=on_tick)
-        self.assertEqual(entry["outcome"], "superseded")
-        send.assert_not_called()
-
-    def test_resend_after_clear_is_not_held_by_quiet(self):
-        # /clear の後に本文を送り直す道では、10分の待ちは既に明けている（もう一度10分待たない）
-        send = mock.Mock(
-            side_effect=[
-                self._cleared_error(),
-                {"session_id_before": "sess-b", "session_id_after": "sess-b"},
-            ]
-        )
-        entry, send, clock = self._run_quiet(
-            400,
-            send=send,
-            state=lambda: self._st(
-                "idle", "sess-a" if send.call_count == 0 else "sess-b"
+    def test_grace_long_when_human_spoke_9_minutes_ago(self):
+        # 判定時点の9分前に人の発言 → 入力待ちが60秒続くまで送らない
+        self.append(
+            "sess-a",
+            self._timed(
+                _prompt("見ておいて", {"kind": "human"}), self.GRACE_BASE - 540
             ),
         )
+        entry, send, elapsed = self._run_grace()
         self.assertEqual(entry["outcome"], "done")
-        self.assertEqual(send.call_count, 2)
-        self.assertLess(clock.now, 400 + 3 * sc.IDLE_STABLE_SEC)
+        self.assertGreaterEqual(elapsed, sc.GRACE_RECENT_HUMAN_SEC)
+        self.assertLess(elapsed, sc.GRACE_RECENT_HUMAN_SEC + 3)
+        self.assertEqual(entry["grace_sec"], sc.GRACE_RECENT_HUMAN_SEC)
+        self.assertEqual(
+            entry["last_human_at"],
+            datetime.datetime.fromtimestamp(self.GRACE_BASE - 540).isoformat(
+                timespec="seconds"
+            ),
+        )
+        # 結果の記録（ファイル）の発火の行にも残る
+        with open(sc.RESULT_LOG, encoding="utf-8") as f:
+            logged = [json.loads(line) for line in f]
+        self.assertEqual(logged[-1]["grace_sec"], sc.GRACE_RECENT_HUMAN_SEC)
+        self.assertEqual(logged[-1]["last_human_at"], entry["last_human_at"])
+
+    def test_grace_short_when_human_spoke_11_minutes_ago(self):
+        # 11分前の発言は数えない → いまどおり10秒
+        self.append(
+            "sess-a",
+            self._timed(
+                _prompt("見ておいて", {"kind": "human"}), self.GRACE_BASE - 660
+            ),
+        )
+        entry, send, elapsed = self._run_grace()
+        self.assertEqual(entry["outcome"], "done")
+        self.assertGreaterEqual(elapsed, sc.IDLE_STABLE_SEC)
+        self.assertLess(elapsed, sc.IDLE_STABLE_SEC + 3)
+        self.assertEqual(entry["grace_sec"], sc.IDLE_STABLE_SEC)
+        self.assertIsNone(entry["last_human_at"])
+
+    def test_grace_short_when_only_machine_sends(self):
+        # 送り込みだけ（受け箱の plugin・管理役の api・タスクの通知・自動の文）→ 10秒
+        at = self.GRACE_BASE - 60
+        self.append(
+            "sess-a",
+            self._timed(
+                _prompt(
+                    "管理役（本番）からの指示です。",
+                    {"kind": "plugin", "name": "web-app-inbox", "asUser": True},
+                ),
+                at,
+            ),
+            self._timed(
+                _prompt("<task-notification>x", {"kind": "task-notification"}), at
+            ),
+            self._timed(
+                _prompt(sc.RESUME_TEXT.format(path="C:/x"), {"kind": "human"}), at
+            ),
+            self._timed(_queued("管理役から", {"kind": "peer"}, self._iso(at)), at),
+        )
+        self._screen_send(4242, at, source="api")
+        self._screen_send(4242, at, source="machine:mail-follower")
+        entry, send, elapsed = self._run_grace()
+        self.assertEqual(entry["outcome"], "done")
+        self.assertLess(elapsed, sc.IDLE_STABLE_SEC + 3)
+        self.assertEqual(entry["grace_sec"], sc.IDLE_STABLE_SEC)
+
+    def test_grace_short_when_no_human(self):
+        # 人の発言が無ければ10秒（人の発言で10分待つことはしない・依頼 e15c9ec5be35）
+        entry, send, elapsed = self._run_grace()
+        self.assertEqual(entry["outcome"], "done")
+        self.assertGreaterEqual(elapsed, sc.IDLE_STABLE_SEC)
+        self.assertLess(elapsed, sc.IDLE_STABLE_SEC + 3)
+        self.assertEqual(entry["grace_sec"], sc.IDLE_STABLE_SEC)
+        self.assertIsNone(entry["last_human_at"])
+        self.assertNotIn("quiet_until", entry)
+
+    def test_human_after_reservation_supersedes(self):
+        # 予約の後に人が話したら、ターンが終わっても送らずに取りやめる（superseded）
+        def on_tick(elapsed):
+            if elapsed == 100:
+                self.append("sess-a", _prompt("まだ話している", {"kind": "human"}))
+
+        entry, send, _ = self._run_grace(
+            states=lambda e: self._st("busy" if e < 200 else "idle"), on_tick=on_tick
+        )
+        self.assertEqual(entry["outcome"], "superseded")
+        send.assert_not_called()
+
+    def test_queued_human_after_reservation_supersedes(self):
+        # ターンの途中に吸い込まれた人の発言（attachment）でも取りやめる
+        def on_tick(elapsed):
+            if elapsed == 100:
+                self.append("sess-a", _queued("追い足し", {"kind": "human"}))
+
+        entry, send, _ = self._run_grace(
+            states=lambda e: self._st("busy" if e < 200 else "idle"), on_tick=on_tick
+        )
+        self.assertEqual(entry["outcome"], "superseded")
+        send.assert_not_called()
+
+    def test_grace_for(self):
+        # 発火の時点から遡って10分以内なら max(60, 短い方)、それ以外は短い方
+        now = 10_000.0
+        cases = [
+            (now - 540, 10, 60),  # 9分前
+            (now - 600, 10, 60),  # ちょうど10分前は「10分以内」
+            (now - 660, 10, 10),  # 11分前
+            (None, 10, 10),  # 発言なし
+            (now - 30, 90, 90),  # 短い方を60より長くしていれば、その長さ
+        ]
+        for last_human, short, expected in cases:
+            with self.subTest(last_human=last_human, short=short):
+                self.assertEqual(sc.grace_for(last_human, now, short), expected)
+        # 設定の値（長い方の猶予・窓の幅）も渡せる
+        self.assertEqual(sc.grace_for(now - 900, now, 5, 90, 1200), 90)
+        self.assertEqual(sc.grace_for(now - 900, now, 5, 90, 600), 5)
+
+    def test_grace_long_after_screen_send(self):
+        # 5002 の画面から人が送った文（会話記録では plugin）も人の発言に数える
+        self._screen_send(4242, self.GRACE_BASE - 120)
+        # 別の pid への画面の送信は数えない
+        self._screen_send(9999, self.GRACE_BASE - 30)
+        entry, send, elapsed = self._run_grace()
+        self.assertEqual(entry["grace_sec"], sc.GRACE_RECENT_HUMAN_SEC)
+        self.assertGreaterEqual(elapsed, sc.GRACE_RECENT_HUMAN_SEC)
+
+    def test_grace_long_when_human_spoke_in_previous_conversation(self):
+        # /clear の前の会話（同じフォルダの別の記録）に載った人の発言も数える
+        self.append(
+            "sess-before-clear",
+            self._timed(
+                _queued("ちょっと待って", {"kind": "human"}), self.GRACE_BASE - 300
+            ),
+        )
+        entry, send, elapsed = self._run_grace()
+        self.assertEqual(entry["grace_sec"], sc.GRACE_RECENT_HUMAN_SEC)
+        self.assertGreaterEqual(elapsed, sc.GRACE_RECENT_HUMAN_SEC)
+
+    def test_human_sends_during_grace_supersedes(self):
+        # 60秒の待ちの途中で人が送った → 取りやめ（送らない）
+        self.append(
+            "sess-a",
+            self._timed(
+                _prompt("見ておいて", {"kind": "human"}), self.GRACE_BASE - 540
+            ),
+        )
+
+        def on_tick(elapsed):
+            if elapsed == 30:
+                self.append("sess-a", _prompt("やっぱりこれも", {"kind": "human"}))
+
+        entry, send, elapsed = self._run_grace(on_tick=on_tick)
+        self.assertEqual(entry["outcome"], "superseded")
+        send.assert_not_called()
+
+    def test_screen_send_during_grace_supersedes(self):
+        # 画面からの送信（会話記録に plugin で載る）も取りやめ
+        self._screen_send(4242, self.GRACE_BASE - 100)
+
+        def on_tick(elapsed):
+            if elapsed == 30:
+                self.append(
+                    "sess-a",
+                    _prompt("画面から", {"kind": "plugin", "name": "web-app-inbox"}),
+                )
+
+        entry, send, _ = self._run_grace(on_tick=on_tick)
+        self.assertEqual(entry["outcome"], "superseded")
+        send.assert_not_called()
+
+    def test_grace_is_chosen_again_after_busy(self):
+        # 入力待ちが途切れたら選び直す: 判定時点で発言が窓の外になっていれば10秒
+        self.append(
+            "sess-a",
+            self._timed(
+                _prompt("見ておいて", {"kind": "human"}), self.GRACE_BASE - 580
+            ),
+        )
+        entry, send, elapsed = self._run_grace(
+            states=lambda e: self._st("busy" if 15 <= e < 100 else "idle")
+        )
+        self.assertEqual(entry["outcome"], "done")
+        self.assertEqual(entry["grace_sec"], sc.IDLE_STABLE_SEC)
+        self.assertGreaterEqual(elapsed, 100 + sc.IDLE_STABLE_SEC)
+        self.assertLess(elapsed, 100 + sc.IDLE_STABLE_SEC + 3)
+
+    def test_grace_values_from_settings(self):
+        # 設定の値（grace_idle_sec・grace_recent_human_sec・recent_human_window_sec）を予約に入れる
+        self._settings(
+            grace_idle_sec=5, grace_recent_human_sec=90, recent_human_window_sec=1200
+        )
+        cfg = sc.text_config()
+        self.assertEqual(
+            (
+                cfg["idle_stable_sec"],
+                cfg["grace_recent_human_sec"],
+                cfg["recent_human_window_sec"],
+            ),
+            (5, 90, 1200),
+        )
+        self.assertEqual(cfg["warnings"], [])
+        # 窓を広げれば15分前の発言も数える
+        self.append(
+            "sess-a",
+            self._timed(
+                _prompt("見ておいて", {"kind": "human"}), self.GRACE_BASE - 900
+            ),
+        )
+        entry, _, elapsed = self._run_grace(
+            reservation_extra={
+                "idle_stable_sec": 5,
+                "grace_recent_human_sec": 90,
+                "recent_human_window_sec": 1200,
+            }
+        )
+        self.assertEqual(entry["grace_sec"], 90)
+        self.assertGreaterEqual(elapsed, 90)
+
+    def test_grace_settings_defaults_and_bad_values(self):
+        # 既定は 10・60・600。前からの self_clear_idle_stable_sec も読む。使えない値は既定に戻す
+        cfg = sc.text_config({})
+        self.assertEqual(
+            (
+                cfg["idle_stable_sec"],
+                cfg["grace_recent_human_sec"],
+                cfg["recent_human_window_sec"],
+            ),
+            (10, 60, 600),
+        )
+        self.assertEqual(
+            sc.text_config({"self_clear_idle_stable_sec": 7})["idle_stable_sec"], 7
+        )
+        self.assertEqual(
+            sc.text_config({"self_clear_idle_stable_sec": 7, "grace_idle_sec": 3})[
+                "idle_stable_sec"
+            ],
+            3,
+        )
+        bad = sc.text_config(
+            {"grace_recent_human_sec": -1, "recent_human_window_sec": "x"}
+        )
+        self.assertEqual(bad["grace_recent_human_sec"], 60)
+        self.assertEqual(bad["recent_human_window_sec"], 600)
+        self.assertEqual(len(bad["warnings"]), 2)
+        # 無限大（JSON の Infinity）・NaN も既定に戻す（区切られなくなるため）
+        inf = sc.text_config(
+            {"grace_recent_human_sec": float("inf"), "grace_idle_sec": float("nan")}
+        )
+        self.assertEqual(inf["grace_recent_human_sec"], 60)
+        self.assertEqual(inf["idle_stable_sec"], 10)
+        self.assertEqual(len(inf["warnings"]), 2)
+
+    def test_old_human_is_not_recent(self):
+        # 最後の発言が20分前なら、その発言を直近に数えない（10秒）
+        old = self.GRACE_BASE - 1200
+        self.append("sess-a", self._timed(_prompt("前の話", {"kind": "human"}), old))
+        entry, _, elapsed = self._run_grace()
+        self.assertEqual(entry["grace_sec"], sc.IDLE_STABLE_SEC)
+        self.assertIsNone(entry["last_human_at"])
+        self.assertLess(elapsed, sc.IDLE_STABLE_SEC + 3)
+
+    def test_long_grace_extends_deadline(self):
+        # 上限の直前にターンが終わっても、長い猶予の分だけ上限を延ばして区切る（時間切れにしない）
+        self.append(
+            "sess-a",
+            self._timed(_prompt("見ておいて", {"kind": "human"}), self.GRACE_BASE - 30),
+        )
+        entry, _, elapsed = self._run_grace(
+            states=lambda e: self._st("busy" if e < 5 else "idle"),
+            reservation_extra={"deadline_epoch": self.GRACE_BASE + 60},
+        )
+        self.assertEqual(entry["outcome"], "done")
+        self.assertEqual(entry["grace_sec"], sc.GRACE_RECENT_HUMAN_SEC)
+        self.assertGreaterEqual(elapsed, 5 + sc.GRACE_RECENT_HUMAN_SEC)
+
+    def test_resend_after_clear_keeps_short_grace(self):
+        # /clear 済みで本文を送り直す待ちは、人の発言が近くても短い猶予のまま
+        self.append(
+            "sess-a",
+            self._timed(_prompt("見ておいて", {"kind": "human"}), self.GRACE_BASE - 30),
+        )
+        send_calls = []
+
+        def send(*args, **kwargs):
+            send_calls.append(kwargs)
+            if len(send_calls) == 1:
+                raise self._cleared_error()
+            return {"session_id_before": "sess-b", "session_id_after": "sess-b"}
+
+        clock = FakeClock()
+        clock.now = self.GRACE_BASE
+        reservation = self._reservation()
+        reservation["deadline_epoch"] = self.GRACE_BASE + 1800
+        with mock.patch.object(
+            sm,
+            "_read_state",
+            side_effect=lambda pid: self._st(
+                "idle", "sess-a" if not send_calls else "sess-b"
+            ),
+        ), mock.patch.object(
+            sm, "is_session_alive", return_value=True
+        ), mock.patch.object(
+            sm, "_process_create_time", return_value=123.0
+        ), mock.patch.object(
+            sm, "send_to_session", side_effect=send
+        ):
+            entry = sc._watch(reservation, sleep=clock.sleep, clock=clock.time)
+        self.assertEqual(entry["outcome"], "done")
+        elapsed = clock.now - self.GRACE_BASE
+        # 1回目は60秒の猶予、送り直しは10秒ほど
+        self.assertGreaterEqual(elapsed, sc.GRACE_RECENT_HUMAN_SEC)
+        self.assertLess(elapsed, sc.GRACE_RECENT_HUMAN_SEC + sc.IDLE_STABLE_SEC + 5)
 
     def test_new_work_supersedes(self):
         # 予約の後、ターンの途中のツール結果は数えず、ほかのセッションからの連絡で取りやめる
@@ -1102,6 +1551,49 @@ class TestWatch(_TempDir):
         error.cleared = True
         error.session_id_after = "sess-b"
         return error
+
+    def test_clear_near_extended_deadline_leaves_time_to_resend(self):
+        # 延ばした上限の間際で /clear だけ済んでも、本文を送り直す時間を残して届ける（評価2周目 中1）
+        base = float(int(time.time()))
+        self.append(
+            "sess-a",
+            dict(
+                _prompt("見ておいて", {"kind": "human"}),
+                timestamp=datetime.datetime.fromtimestamp(
+                    base - 30, tz=datetime.timezone.utc
+                ).isoformat(),
+            ),
+        )
+        clock = FakeClock()
+        clock.now = base
+        reservation = self._reservation()
+        reservation["deadline_epoch"] = base + 60
+        calls = []
+
+        def send(*args, **kwargs):
+            calls.append(clock.now)
+            if len(calls) == 1:
+                raise self._cleared_error()
+            return {"session_id_before": "sess-b", "session_id_after": "sess-b"}
+
+        def read_state(pid):
+            if clock.now - base < 5:
+                return self._st("busy")
+            return self._st("idle", "sess-a" if not calls else "sess-b")
+
+        with mock.patch.object(
+            sm, "_read_state", side_effect=read_state
+        ), mock.patch.object(
+            sm, "is_session_alive", return_value=True
+        ), mock.patch.object(
+            sm, "_process_create_time", return_value=123.0
+        ), mock.patch.object(
+            sm, "send_to_session", side_effect=send
+        ):
+            entry = sc._watch(reservation, sleep=clock.sleep, clock=clock.time)
+        self.assertEqual(entry["outcome"], "done")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(entry["grace_sec"], sc.GRACE_RECENT_HUMAN_SEC)
 
     def test_resends_body_after_clear(self):
         send = mock.Mock(
@@ -1399,16 +1891,19 @@ class TestTool(_TempDir):
         self.assertEqual(code, tool.EXIT_OK)
         self.assertIn("予約しました", out)
         self.assertIn("ターンを終えて", out)
-        self.assertIn("入力待ちが10秒続くと /clear", out)
-        self.assertNotIn("10分", out)
+        self.assertIn(
+            "入力待ちが60秒（人の最後の発言から10分を過ぎていれば10秒）続くと /clear",
+            out,
+        )
+        self.assertIn("ターンを終える前に人・ほかのセッション・通知から", out)
         method, path, body = _Handler.received[-1]
         self.assertEqual((method, path), ("POST", "/api/sessions/request-clear"))
         self.assertEqual(
             body, {"handoff": os.path.abspath(self.handoff), "wait_sec": 120}
         )
 
-    def test_reserved_with_quiet_wait(self):
-        # 人の発言から10分たっていなければ、その時刻まで待つことを伝える
+    def test_reserved_ignores_old_quiet_until(self):
+        # 古い版のサーバーが quiet_until を返しても、案内は今の2段の文のまま（10分待つとは言わない）
         code, out, _ = self._main(
             "--url",
             self.url,
@@ -1424,9 +1919,8 @@ class TestTool(_TempDir):
             },
         )
         self.assertEqual(code, tool.EXIT_OK)
-        self.assertIn("人の最後の発言から10分たつ 2026-10-20T19:05:00 まで", out)
-        self.assertIn("それまでに人・ほかのセッション・通知から", out)
-        self.assertNotIn("10秒続くと", out)
+        self.assertNotIn("2026-10-20T19:05:00", out)
+        self.assertIn("入力待ちが60秒（人の最後の発言から10分を過ぎていれば10秒）", out)
 
     def test_already_reserved(self):
         code, _, err = self._main(

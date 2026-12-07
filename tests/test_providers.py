@@ -1033,7 +1033,7 @@ def test_default_trigger_text_fits_paste_threshold_with_deep_cwd():
         assert "2 なら" in text
     # 短い cwd なら今までどおりの形（--handoff つき・長い説明）
     text = ac.trigger_text(5002, cwd="C:/w")
-    assert "--handoff C:/w/NOW.md" in text and "2 なら出た理由を読み" in text
+    assert "--handoff C:/w/NOW.md" in text and "(1) 下の --handoff" in text
 
 
 def test_naming_backend_is_case_insensitive():

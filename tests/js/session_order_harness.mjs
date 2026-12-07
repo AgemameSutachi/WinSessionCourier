@@ -16,10 +16,10 @@ const code = html.slice(begin, end);
 const context = {};
 vm.createContext(context);
 vm.runInContext(
-    code + "\nthis.api = { sortSessions, groupSessions, sessionFolderOf, sessionTimeMs, sessionDisplayName };",
+    code + "\nthis.api = { sortSessions, groupSessions, sessionFolderOf, sessionTimeMs, sessionDisplayName, filterSessions };",
     context,
 );
-const { sortSessions, groupSessions, sessionFolderOf, sessionTimeMs, sessionDisplayName } = context.api;
+const { sortSessions, groupSessions, sessionFolderOf, sessionTimeMs, sessionDisplayName, filterSessions } = context.api;
 
 const rows = [
     { pid: 1, name: "beta", status: "idle", account: "sub", updated_at: 3000, started_at: 100,
@@ -86,5 +86,26 @@ out.display_name = [
     sessionDisplayName({ name: "名前", cwd: "x" }),
 ];
 out.time_ms = [sessionTimeMs(5), sessionTimeMs("2026-11-15T00:00:00Z"), sessionTimeMs("x"), sessionTimeMs(null)];
+
+// 検索: 中間一致・大文字小文字と全角半角を区別しない・空白で区切った語はすべて含む
+const labels = { status: (s) => ({ idle: "待機中", busy: "作業中", waiting: "対応待ち" })[s], account: (n) => "acct-" + n };
+const find = (q) => pids(filterSessions(rows, q, labels));
+out.filter = {
+    empty: find(""),
+    blank: find("   "),
+    mid_name: find("lph"),
+    case: find("DELTA"),
+    fullwidth: find("ＤＥＬ"),
+    cwd: find("tools"),
+    project_key: find("claude-web-app/projects"),
+    account_label: find("acct-sub"),
+    status_label: find("作業中"),
+    pid: find("3"),
+    and_terms: find("projects  delta"),
+    none: find("zzz"),
+    managed_cwd: find("F:/d/developing"),
+    no_labels: pids(filterSessions(rows, "作業中")),
+};
+out.filter_untouched = pids(rows);
 
 process.stdout.write(JSON.stringify(out));

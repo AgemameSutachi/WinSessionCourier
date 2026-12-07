@@ -173,6 +173,41 @@ class TestDecide(unittest.TestCase):
             "idle",
         )
 
+    def test_size_rule_by_growth_from_base(self):
+        # 起点が分かる会話は「起点から6万を超えて伸びた」で当てる（2026-11-21・依頼 f06b029569b0）
+        self.assertEqual(CONFIG["size_growth_tokens"], 60_000)
+        hit = self.decide(3, 91_000, 3, base=30_000)
+        self.assertEqual(hit[0], "size")
+        self.assertIn(
+            "起点 30,000 から 61,000 伸びて文脈 91,000（線は伸び 6万）", hit[1]
+        )
+        # 起点5万・文脈10.5万は伸び5.5万で当たらない（絶対値の10万は超えていても）
+        self.assertIsNone(self.decide(3, 105_000, 3, base=50_000))
+        # 起点が分からない会話だけ今までの絶対値10万で見る
+        hit = self.decide(3, 101_000, 3)
+        self.assertEqual(hit[0], "size")
+        self.assertIn("起点不明・文脈 101,000 > 100,000", hit[1])
+        # 線は設定で替えられる
+        config = ac.config_from({"auto_clear_size_growth_tokens": 40_000})
+        self.assertEqual(config["size_growth_tokens"], 40_000)
+        self.assertEqual(
+            ac.decide(
+                _session(status_updated_at=(NOW - 180) * 1000),
+                95_000,
+                NOW,
+                config,
+                last_response=NOW - 180,
+                base_context=50_000,
+            )[0],
+            "size",
+        )
+        self.assertEqual(
+            ac.config_from({"auto_clear_size_growth_tokens": "x"})[
+                "size_growth_tokens"
+            ],
+            60_000,
+        )
+
     def test_size_rule_after_settle(self):
         self.assertEqual(self.decide(3, 150_000, 3)[0], "size")
         # 止まった直後（差し戻しで作業へ戻るかもしれない）は当てない
@@ -259,6 +294,30 @@ class TestDecide(unittest.TestCase):
         self.assertEqual(
             ac.exclusions(_session(kind="print"), False, False),
             ["入力欄の無い実行"],
+        )
+        # 作業場のフォルダ名・名前（小文字の集合）で外す
+        skip = ac.config_from({"auto_clear_skip_projects": ["CHILD", 3, ""]})[
+            "skip_projects"
+        ]
+        self.assertEqual(skip, ("child",))
+        # 状態の API（GET /api/auto-clear）は config を JSON で返す
+        json.dumps(ac.config_from({"auto_clear_skip_projects": ["a", "b"]}))
+        self.assertEqual(
+            ac.exclusions(_session(), False, False, skip_projects=skip),
+            ["区切りの対象外のプロジェクト"],
+        )
+        self.assertEqual(
+            ac.exclusions(
+                _session(name="", cwd="C:/work/child/"),
+                False,
+                False,
+                skip_projects=skip,
+            ),
+            ["区切りの対象外のプロジェクト"],
+        )
+        self.assertEqual(
+            ac.config_from({"auto_clear_skip_projects": "child"})["skip_projects"],
+            (),
         )
 
     def test_shell_status_counts_as_input_ready(self):
@@ -790,7 +849,10 @@ class TestBackgroundWork(unittest.TestCase):
         )
         scan = self.work.scan(self.path, NOW)
         self.assertEqual(scan["base_context"], 71_404)
-        self.assertEqual(self._idle_hit(scan, 120_491, NOW - 290)[0], "size")
+        # 大きさの線は起点からの伸び6万（2026-11-21・依頼 f06b029569b0）。実物の 120,491 は伸び約4.9万で当たらず、
+        # 起点から6万を超えて伸びれば当たる
+        self.assertIsNone(self._idle_hit(scan, 120_491, NOW - 290))
+        self.assertEqual(self._idle_hit(scan, 131_405, NOW - 290)[0], "size")
         # 別のファイルを Read しても止めない（上限まで伸ばす従来の形）
         work = ac.BackgroundWork()
         path = os.path.join(self.tmp.name, "other.jsonl")
@@ -1185,6 +1247,72 @@ class TestTick(_Base):
         self.assertEqual(self.make().tick([_session()], {}, NOW + 120), [])
         self.assertEqual(self.make().status()["recent"][-1]["outcome"], "would_send")
 
+    def _screen_send(self, pid, epoch, source="screen"):
+        entry = {
+            "ts": datetime.datetime.fromtimestamp(epoch)
+            .astimezone()
+            .isoformat(timespec="seconds"),
+            "kind": "text",
+            "ok": True,
+            "target": {"pid": pid, "name": "child", "session_id": "sess-a"},
+            "text": "画面から",
+            "source": source,
+        }
+        with open(send_history.HISTORY_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def test_screen_send_counts_as_human_for_quiet_rule(self):
+        """5002 の画面から人が送った文（会話記録では plugin）も、人の発言から10分は当てない（2026-11-16 別の役）。"""
+        self._screen_send(4242, NOW - 120)
+        self.assertEqual(self.auto.tick([_session()], {}, NOW), [])
+        # 管理役・道具の送信（api・machine）は数えない＝今までどおり当たる
+        other = self.make()
+        with open(send_history.HISTORY_FILE, "w", encoding="utf-8"):
+            pass
+        self._screen_send(4242, NOW - 120, source="api")
+        self._screen_send(4242, NOW - 120, source="machine:x")
+        # 別の pid への画面の送信も数えない
+        self._screen_send(7, NOW - 60)
+        self.assertEqual(
+            [h["rule"] for h in other.tick([_session()], {}, NOW)], ["size"]
+        )
+
+    def test_old_screen_send_does_not_hold(self):
+        # 大きさの規則は人の発言から human_quiet_minutes（既定15分）たてば当たる。20分前の画面の送信は止めない
+        self._screen_send(4242, NOW - 1200)
+        self.assertEqual(
+            [h["rule"] for h in self.auto.tick([_session()], {}, NOW)], ["size"]
+        )
+
+    def test_trigger_text_with_background_stays_long(self):
+        """裏の仕事つきでも、深い作業場と venv の Python で長い形に収まる（Chrome の一手を足した後も・5.32節）。"""
+        cwd = "F:/SharedDrive0/develop/developing/example-session-tool/projects/example-game-b"
+        python = "C:/Users/someone/temp/venv/claude-web-app/Scripts/python.exe"
+        text = ac.trigger_text(5002, python=python, background=2, cwd=cwd)
+        self.assertLessEqual(len(text), sm.PASTE_THRESHOLD_CHARS)
+        self.assertIn("(1) 下の --handoff", text)
+        self.assertIn("tabs_close_mcp", text)
+        self.assertIn("tabs_close_mcp", ac.TRIGGER_TEXT_SHORT)
+
+    def test_skipped_project_is_not_asked(self):
+        """設定 auto_clear_skip_projects の作業場は、規則に当たっても区切りを頼まない（依頼 9358567adc00）。"""
+        settings = dict(ON, auto_clear_skip_projects=["Child", "other"])
+        # 規則には当たる（試験の既定の会話は size に当たる）
+        self.assertEqual(
+            ac.decide(_session(), 500_000, NOW, CONFIG, NOW - 300)[0], "size"
+        )
+        self.assertEqual(self.auto.tick([_session()], settings, NOW), [])
+        self.sender.assert_not_called()
+        view = self.auto.assess(_session(), NOW)
+        self.assertIn("区切りの対象外のプロジェクト", view["excluded"])
+        self.assertIsNone(view["rule"])
+
+    def test_other_projects_still_asked_with_skip_list(self):
+        settings = dict(ON, auto_clear_skip_projects=["someone-else"])
+        hits = self.auto.tick([_session()], settings, NOW)
+        self.assertEqual([h["rule"] for h in hits], ["size"])
+        self.assertEqual(self.sender.call_count, 1)
+
     def test_quota_stopped_session_is_excluded(self):
         """枠切れで止まった会話には区切りを頼まない（5.31節の評価で残した低・2026-11-02）。"""
         stopped = _session(quota_stop={"window": "five_hour", "recovered": False})
@@ -1296,15 +1424,15 @@ class TestTick(_Base):
         session = self._moved_transcript("sess-moved", NOW - 3043)
         self.transcript(
             "sess-moved",
-            118_000,
+            153_000,
             _human(NOW - 3020),
             _with_usage(_assistant(NOW - 3010), 105_000),
-            _with_usage(_assistant(NOW - 3005), 117_997),
+            _with_usage(_assistant(NOW - 3005), 152_997),
         )
         session["status_updated_at"] = (NOW - 3005) * 1000
         view = self.auto.assess(session, NOW + 10)
         self.assertEqual(view["base_context_tokens"], 72_039 + 20_806)
-        # 跳ねた後の基準から 2万以上伸びた（基準を上げても 10万を超える仕事は区切る）
+        # 跳ねた後の基準から6万を超えて伸びた（基準を上げても、その後の仕事の伸びは区切る）
         hits = self.auto.tick([session], ON, NOW + 10)
         self.assertEqual([h["rule"] for h in hits], ["size"])
         self.sender.assert_called_once()

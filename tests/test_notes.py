@@ -11,6 +11,9 @@ import session_manager as sm
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# 本番は Windows。鍵の大小の畳み込み・ドライブ文字など Windows のパスの意味だけを試すもの
+WINDOWS_PATHS = pytest.mark.skipif(os.name != "nt", reason="Windows のパスの意味を試す")
+
 
 def test_load_empty_and_save(tmp_path):
     state = str(tmp_path / "state")
@@ -119,11 +122,16 @@ def test_read_error_hides_store_path(tmp_path, monkeypatch):
 
 def test_note_key():
     assert notepad.note_key("developing/a", "C:/x") == "developing/a"
-    assert notepad.note_key(None, "C:/X/y").startswith("cwd:")
-    assert notepad.note_key(None, "C:/X/y") == notepad.note_key(None, "c:/x/Y")
     assert notepad.note_key(None, None) is None
     with pytest.raises(notepad.NoteError):
         notepad.load("unused", None)
+
+
+@WINDOWS_PATHS
+def test_note_key_folds_windows_path():
+    """作業フォルダから作る鍵は、大小とドライブ文字の違いを同じに畳む。"""
+    assert notepad.note_key(None, "C:/X/y").startswith("cwd:")
+    assert notepad.note_key(None, "C:/X/y") == notepad.note_key(None, "c:/x/Y")
 
 
 @pytest.fixture(scope="module")

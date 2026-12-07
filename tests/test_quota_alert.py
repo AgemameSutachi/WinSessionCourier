@@ -189,7 +189,7 @@ class QuotaAlertTickTest(unittest.TestCase):
         # 管理役への知らせが無効の間は溜まらず、印も付かない（低1）
         self.assertEqual(alert.tick([a], {}, NOW), 0)
         self.assertEqual(notices.status()["pending"], [])
-        settings["liaison"]["tool"] = "C:/x/claude_send.py"
+        settings["liaison"]["tool"] = "C:/x/notify_tool.py"
         self.assertEqual(alert.tick([a], {}, NOW + qa.RETRY_SEC + 1), 0)
         self.assertEqual(len(notices.status()["pending"]), 1)
         # 設定が置かれたが送れない → 3回で諦める
@@ -225,7 +225,7 @@ class QuotaAlertTickTest(unittest.TestCase):
             alert.tick([a], {}, t)
             t += qa.RETRY_SEC * qa.MAX_ATTEMPTS + 1
         self.assertEqual(notices.status()["pending"], [])
-        settings["liaison"]["tool"] = "C:/x/claude_send.py"
+        settings["liaison"]["tool"] = "C:/x/notify_tool.py"
         alert.tick([a], {}, t)
         self.assertEqual(len(notices.status()["pending"]), 1)
         self.assertEqual(self.posts, [])

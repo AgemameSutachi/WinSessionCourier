@@ -13,7 +13,7 @@
                       ``Authorization: Bearer <合言葉>`` か ``X-Claude-Web-App-Token`` で渡す。
 
 ループバック（127.0.0.1・::1）からの接続は合言葉なしで通す。区切りの予約
-（request_self_clear.py）や claude-session-resumer は同じ機械の 127.0.0.1 から呼び、
+（request_self_clear.py）や 起こし直しの道具は同じ機械の 127.0.0.1 から呼び、
 予約の本人確認も接続の持ち主で行う（self_clear.caller_pid）ため。
 ただし中継（tailscale serve・リバースプロキシ）を通った接続は、相手がループバックに見えても
 中継の印（X-Forwarded-For 等のヘッダー）があれば外からの接続として扱う。

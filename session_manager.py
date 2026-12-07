@@ -21,7 +21,7 @@
 """
 
 import ctypes
-import ctypes.wintypes as wt
+import functools
 import glob
 import json
 import os
@@ -31,9 +31,12 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import uuid
 from xml.sax.saxutils import escape as xml_escape
 
+# ctypes.wintypes は使う関数の中で読む（Windows 以外では読み込みで落ちうる。束の Linux でもこのモジュールと
+# 試験を読み込めるように・伝言 webapp-b1-a5da の B1）。psutil は Linux でも動き、試験が sm.psutil を差し替えるので一番上のまま
 import psutil
 
 import accounts
@@ -526,7 +529,12 @@ def _spawn_detached(argv, cwd, env):
 
 
 def process_win_session(pid):
-    """プロセスが属する Windows セッション番号を返す（取れなければ None）。"""
+    """プロセスが属する Windows セッション番号を返す（取れなければ None・Windows 以外も None）。"""
+    try:
+        import ctypes.wintypes as wt
+    except (ImportError, ValueError):
+        return None
+
     sid = wt.DWORD()
     try:
         if ctypes.windll.kernel32.ProcessIdToSessionId(int(pid), ctypes.byref(sid)):
@@ -544,10 +552,15 @@ def process_elevation(pid):
     （評価役の指摘。gsudo の作者の回答 so60454914）。UAC で絞られたトークンと SAFER の
     「通常の利用者」トークンでは、Administrators は拒否専用（deny-only）になり、ここでは False。
     通常権限のプロセスから昇格したプロセスは開けないことがある（2026-10-11 実測:
-    アクセス拒否）ため、その場合は None。
+    アクセス拒否）ため、その場合は None。Windows 以外も None。
     """
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    try:
+        import ctypes.wintypes as wt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    except (ImportError, ValueError, AttributeError, OSError):
+        return None
     kernel32.OpenProcess.restype = wt.HANDLE
     process_query_limited_information = 0x1000
     token_query = 0x0008
@@ -581,7 +594,7 @@ def process_elevation(pid):
         # TOKEN_GROUPS: DWORD GroupCount のあとに SID_AND_ATTRIBUTES の配列（ポインタの境界に揃う）
         count = wt.DWORD.from_buffer(buffer).value
         offset = ctypes.sizeof(ctypes.c_void_p)
-        groups = (_SidAndAttributes * count).from_buffer(buffer, offset)
+        groups = (_win_structs().SidAndAttributes * count).from_buffer(buffer, offset)
         for group in groups:
             if group.Sid and advapi32.EqualSid(ctypes.c_void_p(group.Sid), admin_sid):
                 return bool(group.Attributes & se_group_enabled) and not (
@@ -598,11 +611,17 @@ def process_elevation(pid):
 
 def _current_user_name():
     """`コンピューター名\\ユーザー名` 形式の実行ユーザー名を返す（S4U タスクの指定用）。"""
-    size = wt.ULONG(256)
-    buffer = ctypes.create_unicode_buffer(size.value)
-    # NameSamCompatible = 2
-    if ctypes.windll.secur32.GetUserNameExW(2, buffer, ctypes.byref(size)):
-        return buffer.value
+    try:
+        import ctypes.wintypes as wt
+
+        size = wt.ULONG(256)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        # NameSamCompatible = 2
+        if ctypes.windll.secur32.GetUserNameExW(2, buffer, ctypes.byref(size)):
+            return buffer.value
+    except (ImportError, ValueError, AttributeError):
+        # Windows 以外（wintypes・windll が無い）だけ。Windows の本物の失敗は隠さない
+        pass
     return f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}"
 
 
@@ -758,40 +777,52 @@ def _spawn_via_task(argv, cwd, target, run_level="LeastPrivilege", env_overrides
     return int(response["pid"])
 
 
-class _StartupInfo(ctypes.Structure):
-    _fields_ = [
-        ("cb", wt.DWORD),
-        ("lpReserved", wt.LPWSTR),
-        ("lpDesktop", wt.LPWSTR),
-        ("lpTitle", wt.LPWSTR),
-        ("dwX", wt.DWORD),
-        ("dwY", wt.DWORD),
-        ("dwXSize", wt.DWORD),
-        ("dwYSize", wt.DWORD),
-        ("dwXCountChars", wt.DWORD),
-        ("dwYCountChars", wt.DWORD),
-        ("dwFillAttribute", wt.DWORD),
-        ("dwFlags", wt.DWORD),
-        ("wShowWindow", wt.WORD),
-        ("cbReserved2", wt.WORD),
-        ("lpReserved2", ctypes.c_void_p),
-        ("hStdInput", wt.HANDLE),
-        ("hStdOutput", wt.HANDLE),
-        ("hStdError", wt.HANDLE),
-    ]
+@functools.lru_cache(maxsize=None)
+def _win_structs():
+    """Windows API に渡す構造体（STARTUPINFOW・PROCESS_INFORMATION・SID_AND_ATTRIBUTES）を作って返す。
 
+    wintypes を読み込みの段で読まないため、最初に使うときに1回だけ作る（同じクラスを使い回す）。
+    """
+    import ctypes.wintypes as wt
 
-class _ProcessInformation(ctypes.Structure):
-    _fields_ = [
-        ("hProcess", wt.HANDLE),
-        ("hThread", wt.HANDLE),
-        ("dwProcessId", wt.DWORD),
-        ("dwThreadId", wt.DWORD),
-    ]
+    class StartupInfo(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD),
+            ("lpReserved", wt.LPWSTR),
+            ("lpDesktop", wt.LPWSTR),
+            ("lpTitle", wt.LPWSTR),
+            ("dwX", wt.DWORD),
+            ("dwY", wt.DWORD),
+            ("dwXSize", wt.DWORD),
+            ("dwYSize", wt.DWORD),
+            ("dwXCountChars", wt.DWORD),
+            ("dwYCountChars", wt.DWORD),
+            ("dwFillAttribute", wt.DWORD),
+            ("dwFlags", wt.DWORD),
+            ("wShowWindow", wt.WORD),
+            ("cbReserved2", wt.WORD),
+            ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wt.HANDLE),
+            ("hStdOutput", wt.HANDLE),
+            ("hStdError", wt.HANDLE),
+        ]
 
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wt.HANDLE),
+            ("hThread", wt.HANDLE),
+            ("dwProcessId", wt.DWORD),
+            ("dwThreadId", wt.DWORD),
+        ]
 
-class _SidAndAttributes(ctypes.Structure):
-    _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wt.DWORD)]
+    class SidAndAttributes(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wt.DWORD)]
+
+    return types.SimpleNamespace(
+        StartupInfo=StartupInfo,
+        ProcessInformation=ProcessInformation,
+        SidAndAttributes=SidAndAttributes,
+    )
 
 
 def _last_error_text():
@@ -846,6 +877,9 @@ def _spawn_restricted(argv, cwd, env_overrides=None):
     Raises:
         SessionError: トークンの作成・起動に失敗した、または時間内に応答が無い場合
     """
+    import ctypes.wintypes as wt
+
+    structs = _win_structs()
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     safer_scopeid_user = 2
@@ -894,7 +928,7 @@ def _spawn_restricted(argv, cwd, env_overrides=None):
             raise SessionError(
                 f"整合性レベルを用意できませんでした（{_last_error_text()}）"
             )
-        label = _SidAndAttributes(sid, se_group_integrity)
+        label = structs.SidAndAttributes(sid, se_group_integrity)
         if not advapi32.SetTokenInformation(
             token,
             token_integrity_level,
@@ -908,9 +942,9 @@ def _spawn_restricted(argv, cwd, env_overrides=None):
         command_line = ctypes.create_unicode_buffer(
             subprocess.list2cmdline([pythonw, TASK_LAUNCHER_SCRIPT, request_path])
         )
-        startup = _StartupInfo()
+        startup = structs.StartupInfo()
         startup.cb = ctypes.sizeof(startup)
-        info = _ProcessInformation()
+        info = structs.ProcessInformation()
         if not advapi32.CreateProcessAsUserW(
             token,
             None,
@@ -944,6 +978,9 @@ def _spawn_restricted(argv, cwd, env_overrides=None):
                         f"通常権限の起動役が、応答を書かずに終了しました（終了コード {code.value}）"
                     )
                 if time.time() >= deadline:
+                    # 起動役を残すと、遅れて台帳に無い claude を起こしたり、待ったまま常駐に残る
+                    # （2026-12-03 の試験の時間切れで1日残り、常駐の棚卸しに当たった）
+                    kernel32.TerminateProcess(launcher, 1)
                     raise SessionError(
                         f"通常権限での起動が {TASK_LAUNCH_TIMEOUT_SEC} 秒以内に完了しませんでした"
                     )
@@ -2913,19 +2950,170 @@ def answer_prompt(pid, answer, verify, allow_unmanaged=False):
 
 # --- 停止 -------------------------------------------------------------------
 
+# 会話記録の中の Claude in Chrome の道具の呼び出し（`"type":"tool_use","id":"toolu_…","name":"…"` の並び）。
+# 道具の一覧（遅延の道具の記録・送った道具の定義・ToolSearch の結果）にも名前は載るので、
+# name だけでなく tool_use の並びで当てる
+_CHROME_TOOL_USE = re.compile(
+    rb'"type":\s*"tool_use",\s*"id":\s*"[^"]*",\s*"name":\s*"mcp__claude-in-chrome__'
+)
+# 会話記録を読む一度の大きさ（境目で名前が切れないよう、前の塊の末尾を重ねて読む）
+_CHROME_SCAN_CHUNK = 1024 * 1024
+# /clear が済んでから止めるまでに置く間（秒）
+STOP_CLEAR_SETTLE_SEC = 2.0
+# 止める前に子へ送る文（自分の Chrome のタブを閉じさせる）。/clear はグループとのつながりを外すだけで
+# Chrome のグループを閉じない（2026-11-21 実測・README 5.32節）ので、/clear の前に子自身に閉じさせる
+# 頭（「止める前の準備です」）は self_clear.AUTOMATED_PREFIXES に載せてあり、人の発言に数えない
+STOP_CLOSE_TABS_TEXT = (
+    "止める前の準備です（claude-web-app からの自動の知らせで、ユーザーの発言ではありません）。"
+    "Claude in Chrome の tabs_context_mcp（createIfEmpty は付けない）で見える、このセッションのタブを、"
+    "tabs_close_mcp で全部閉じてください。タブが無ければ何もしないでください。"
+    "それ以外のこと（引き継ぎ・コミット・区切りの予約も）はせず、閉じ終えたら一言だけ答えてください。"
+)
+# 閉じる指示の後、子が答え終える（会話記録に応答が載り、入力待ちへ戻る）のを待つ上限（秒）。道具2回ぶん
+STOP_CLOSE_TIMEOUT_SEC = 45
+# 止める前の段（閉じさせる・/clear）にかける時間の締め切り（秒）。過ぎたら /clear を送らずに止める
+STOP_PREPARE_DEADLINE_SEC = 120
+# 止める前の /clear を送らない作業場（config/settings.json の stop_clear_skip・作業場のフォルダ名か名前）。
+# Chrome のページ（ログインしたままのもの等）を開いたまま残したい子を書く
+STOP_CLEAR_SKIP_SETTING = "stop_clear_skip"
 
-def stop_session(pid, timeout=10):
+
+def _stop_clear_skip_names():
+    """設定の stop_clear_skip を小文字の集合で返す（読めなければ空）。"""
+    try:
+        with open(INBOX_SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    names = data.get(STOP_CLEAR_SKIP_SETTING) if isinstance(data, dict) else None
+    if not isinstance(names, list):
+        return set()
+    return {n.strip().lower() for n in names if isinstance(n, str) and n.strip()}
+
+
+def used_chrome(session_id):
+    """いまの会話で Claude in Chrome の道具を呼んだか（会話記録に tool_use があるか）。
+
+    Chrome のタブグループは、道具でページを開いた会話ごとに作られ、/clear で閉じる
+    （前の会話のグループは、その会話を終えた /clear で閉じている）。
+    サブエージェントの記録（<会話の番号>/subagents/*.jsonl）も見る。
+    """
+    if not session_id:
+        return False
+    paths = []
+    for path in _transcript_paths(session_id):
+        paths.append(path)
+        paths += glob.glob(os.path.join(path[: -len(".jsonl")], "subagents", "*.jsonl"))
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                tail = b""
+                while True:
+                    chunk = f.read(_CHROME_SCAN_CHUNK)
+                    if not chunk:
+                        break
+                    joined = tail + chunk
+                    if _CHROME_TOOL_USE.search(joined):
+                        return True
+                    # 道具の名前の手前まで（id を含めて200バイトに収まる）を次の塊に重ねる
+                    tail = joined[-256:]
+        except OSError:
+            continue
+    return False
+
+
+def _assistant_after(offsets):
+    """会話記録の、覚えた位置より後ろに応答（assistant の行）が載ったか。"""
+    for path, size in offsets.items():
+        try:
+            with open(path, "rb") as f:
+                f.seek(size)
+                if b'"type":"assistant"' in f.read():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _close_own_tabs(pid, timeout=None):
+    """子へ自分の Chrome のタブを閉じさせ、答え終えるまで待つ。
+
+    送った文が会話記録に載った位置より後ろに応答が載り、入力待ちへ戻ったら答え終えたとみる
+    （状態ファイルで作業中を見張ると、速く答え終えた子を見逃すため）。
+
+    Returns:
+        bool: 時間内に答え終えたか（False なら子はまだ作業中か許可待ち）
+    """
+    # 位置は送る前に取る（文を送っても会話の番号は変わらず、子は入力待ちなので、この位置より後ろの
+    # 応答はこの文への答えだけ。送った後に取ると、送り手が返るまでに書かれた最初の応答を見落とす）
+    before = _read_state(pid) or {}
+    offsets = _transcript_sizes(before["sessionId"]) if before.get("sessionId") else {}
+    send_to_session(pid, text=STOP_CLOSE_TABS_TEXT, allow_unmanaged=True)
+    deadline = time.time() + (STOP_CLOSE_TIMEOUT_SEC if timeout is None else timeout)
+    while time.time() < deadline:
+        state = _read_state(pid)
+        if not state or not is_session_alive(state):
+            return False
+        if is_input_ready(state) and _assistant_after(offsets):
+            return True
+        time.sleep(STATE_POLL_SEC)
+    return False
+
+
+def _clear_before_stop(pid, session):
+    """止める前に子に自分の Chrome のタブを閉じさせ、/clear を送る（依頼 11381ddbf7d6）。
+
+    claude はセッションの終了・強制終了ではページの入ったグループを閉じず、/clear もグループとの
+    つながりを外すだけで閉じない（2026-11-21 実測）。そこで Chrome の道具を使った会話（used_chrome）にだけ、
+    1. 子へ tabs_close_mcp で自分のタブを閉じさせる文を送って答え終えるのを待ち
+       （STOP_CLOSE_TIMEOUT_SEC で答え終えなければ、作業の途中なので /clear は送らずに止める）、
+    2. /clear を送ってから止める（ここまでに STOP_PREPARE_DEADLINE_SEC を過ぎていたら送らない）。
+    送れない・確かめられないとき（作業中・許可待ち・別の送信が進行中・時間切れ・台帳に無い子の入力欄に
+    人の書きかけ）は、そこでやめて止める（止まらないセッションを作らない）。台帳にある子の書きかけは
+    送る文で消える（止めればどのみち失われる）。想定外の例外も failed にして返し、止める処理へ進ませる。
+
+    Returns:
+        str: closed（閉じさせて /clear した）/ not_chrome / skipped（設定で外した）/ failed: <理由>
+    """
+    started = time.time()
+    try:
+        folder = os.path.basename(os.path.normpath(session.get("cwd") or "")).lower()
+        name = (session.get("name") or "").lower()
+        if not used_chrome(session.get("session_id")):
+            return "not_chrome"
+        skip = _stop_clear_skip_names()
+        if (folder and folder in skip) or (name and name in skip):
+            return "skipped"
+        # 台帳に無い子も送る
+        if not _close_own_tabs(pid):
+            return f"failed: タブを閉じる途中で止めた（{STOP_CLOSE_TIMEOUT_SEC} 秒で答え終えなかった）"
+        if time.time() - started > STOP_PREPARE_DEADLINE_SEC:
+            return "failed: 止める前の準備が長引いたので /clear は送らなかった"
+        send_to_session(pid, clear=True, allow_unmanaged=True)
+    except SessionError as e:
+        return f"failed: {e}"
+    except Exception as e:
+        return f"failed: {type(e).__name__}: {e}"
+    time.sleep(STOP_CLEAR_SETTLE_SEC)
+    return "closed"
+
+
+def stop_session(pid, timeout=10, clear_first=True):
     """指定した claude セッションを終了させる。
 
     誤って別のプロセスを落とさないよう、対象が本当に稼働中の claude
     セッションかを確認してから終了する。
+    Chrome の道具を使った会話なら、止める前に /clear を送ってタブグループを閉じさせる
+    （_clear_before_stop。送れなければそのまま止める）。
 
     Args:
         pid: 対象のプロセスID
         timeout: 終了を待つ秒数。過ぎたら強制終了する
+        clear_first: False なら /clear を送らずに止める
 
     Returns:
-        dict: ``pid`` と ``forced``（強制終了したか）
+        dict: ``pid`` と ``forced``（強制終了したか）と ``clear``（止める前の /clear の結果。
+        送らない指定なら None）
 
     Raises:
         SessionError: 対象が見つからない、または終了できない場合
@@ -2933,6 +3121,10 @@ def stop_session(pid, timeout=10):
     session = find_session_by_pid(pid)
     if not session:
         raise SessionError(f"稼働中のセッションが見つかりません: pid={pid}")
+
+    clear = _clear_before_stop(pid, session) if clear_first else None
+    if clear and clear != "not_chrome":
+        safe_console.say(f"[Session] Clear before stop pid={pid}: {clear}", flush=True)
 
     try:
         proc = psutil.Process(int(pid))
@@ -2951,11 +3143,11 @@ def stop_session(pid, timeout=10):
             except psutil.Error:
                 pass
     except psutil.NoSuchProcess:
-        return {"pid": pid, "forced": False}
+        return {"pid": pid, "forced": False, "clear": clear}
     except psutil.Error as e:
         raise SessionError(f"セッションを終了できませんでした: {e}")
 
-    return {"pid": pid, "forced": forced}
+    return {"pid": pid, "forced": forced, "clear": clear}
 
 
 # --- 画面ののぞき見（読み取り専用） -----------------------------------------
@@ -2980,6 +3172,7 @@ def read_console_screen(pid, max_lines=200):
     Raises:
         SessionError: コンソールに接続できない場合
     """
+    import ctypes.wintypes as wt
 
     class COORD(ctypes.Structure):
         _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]

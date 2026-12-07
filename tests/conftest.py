@@ -9,7 +9,7 @@
 
 起こした子の台帳（~/.claude-web-app/launched.json）も一時フォルダへ向ける。本物の launch_session・record_launched を
 呼ぶ試験が本物の台帳に試験のプロセスの記録を書き、掃除で生きている子の記録まで消した（2026-11-02・伝言 8bc5f64d28af。
-19:25 の学マスの予定タスクが 403 not_managed で断られた）。試験の前後で本物の台帳が変わっていたら、全体を失敗にする。
+19:25 のある子の予定タスクが 403 not_managed で断られた）。試験の前後で本物の台帳が変わっていたら、全体を失敗にする。
 
 置き場そのもの（app_state.STATE_DIR）も、アプリのモジュールを読み込む前に環境変数 CLAUDE_WEB_APP_STATE_DIR で
 一時フォルダへ向ける（2026-11-15・評価役の試しの台本が本物の置き場に書いた件）。向け先が無いまま pytest の中で
@@ -42,13 +42,18 @@ import app_state
 import auto_clear
 import liaison
 import machine_send
-import migration_drill
 import quota_alert
 import quota_resume
 import relogin_manager
 import self_clear
 import send_history
 import session_manager
+
+try:
+    # 移行の練習の台本（作者の運用向け・公開の木には入れない）
+    import migration_drill
+except ImportError:
+    migration_drill = None
 
 # 本物の状態の置き場（~/.claude-web-app。試験はここに書いてはいけない）
 REAL_APP_STATE_DIR = app_state.REAL_STATE_DIR
@@ -214,13 +219,14 @@ def _no_real_launched_registry(monkeypatch, tmp_path):
     monkeypatch.setattr(session_manager, "RELOGIN_DIR", str(state / "relogin"))
     monkeypatch.setattr(relogin_manager, "RELOGIN_DIR", str(state / "relogin"))
     # 移行の練習の記録（migration_drill）
-    monkeypatch.setattr(migration_drill, "STATE_DIR", str(state))
-    monkeypatch.setattr(
-        migration_drill, "LOG_PATH", str(state / "migration_drill.log.jsonl")
-    )
-    monkeypatch.setattr(
-        migration_drill, "PHASE_PATH", str(state / "migration_drill.phase.json")
-    )
+    if migration_drill is not None:
+        monkeypatch.setattr(migration_drill, "STATE_DIR", str(state))
+        monkeypatch.setattr(
+            migration_drill, "LOG_PATH", str(state / "migration_drill.log.jsonl")
+        )
+        monkeypatch.setattr(
+            migration_drill, "PHASE_PATH", str(state / "migration_drill.phase.json")
+        )
     launch_dir = os.path.join(TEST_TASK_LAUNCH_ROOT, uuid.uuid4().hex[:12])
     monkeypatch.setattr(session_manager, "TASK_LAUNCH_DIR", launch_dir)
     yield

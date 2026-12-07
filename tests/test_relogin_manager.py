@@ -95,6 +95,56 @@ class TestExtractUrl(unittest.TestCase):
     def test_non_oauth_url_is_ignored(self):
         self.assertIsNone(rl.extract_url(["see https://example.com/docs for help"]))
 
+    def test_short_z_form_is_found(self):
+        """v2.1.330 の /login が出す短い形（state= が無い・79字ほど・claude.ai 宛て）。"""
+        url = (
+            "https://claude.ai/oauth/authorize?z-"
+            + "Ab3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7n"
+        )
+        self.assertGreaterEqual(len(url), 70)
+        lines = [
+            " Browser didn't open? Use the url below to sign in (c to copy)",
+            "",
+            f" {url}",
+            "",
+            " Paste code here if prompted >",
+        ]
+        self.assertEqual(rl.extract_url(lines), url)
+        self.assertNotIn("state=", url)
+
+    def test_old_claude_com_cai_form_is_found(self):
+        """旧い claude.com/cai の形（state= 付き・折り返しあり）も取り出せる。"""
+        lines = [
+            "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88",
+            "ed-5944d1962f5e&response_type=code&state=xyz",
+        ]
+        url = rl.extract_url(lines)
+        self.assertTrue(url.startswith("https://claude.com/cai/oauth/authorize?"))
+        self.assertTrue(url.endswith("&state=xyz"))
+
+    def test_docs_url_on_claude_com_is_not_taken_as_login_url(self):
+        """起動画面の案内（docs の URL）を、ログインの URL と取り違えない。"""
+        self.assertIsNone(
+            rl.extract_url(["See https://code.claude.com/docs/en/overview for help"])
+        )
+
+
+class TestFullScreen(unittest.TestCase):
+    def test_border_lines_are_dropped_and_all_lines_kept(self):
+        lines = (
+            ["╭──────────────╮", "│ Welcome      │", "╰──────────────╯", "", "", ""]
+            + [f"line {i}" for i in range(30)]
+            + ["────────", "  > ", "", ""]
+        )
+        screen = rl._full_screen(lines)
+        self.assertEqual(screen[0], "Welcome")
+        self.assertEqual(screen[1], "")
+        # 末尾20行に絞らない
+        self.assertIn("line 0", screen)
+        self.assertIn("line 29", screen)
+        self.assertEqual(screen[-1], "  >")
+        self.assertFalse(any(set(s) <= set("─╭╮╰╯│ ") and s for s in screen))
+
 
 class TestSubmitCode(unittest.TestCase):
     """コードは貼り付け欄にだけ打たれ、応答・画面・例外の文面に残らない。"""
@@ -308,10 +358,104 @@ class TestStart(unittest.TestCase):
         ) = self.originals
         rl._clear_state()
 
-    def test_failure_to_become_idle_closes_the_login(self):
+    def _still_open(self):
+        """手続きが開いたままか（代役にしていない本物の _login_pid で見る）。"""
+        return self.originals[0]() == os.getpid()
+
+    def test_idle_timeout_keeps_the_login_open_with_full_screen(self):
+        """入力待ちの時間切れでも閉じず、/login を打たずに画面の写しの全文を返す。"""
+        typed = []
+        rl._type = lambda pid, text, enter=True: typed.append(text)
         sm._wait_state = lambda pid, predicate, timeout: None
-        with self.assertRaises(rl.ReloginError):
-            rl.start()
+        rl._screen = lambda pid: [
+            "╭────╮",
+            "│ Do you trust this folder? │",
+            "╰────╯",
+        ] + [f"row {i}" for i in range(25)]
+        result = rl.start()
+        self.assertIsNone(result["url"])
+        self.assertEqual(result["stage"], "idle_timeout")
+        self.assertEqual(result["screen"][0], "Do you trust this folder?")
+        self.assertEqual(len(result["screen"]), 26)
+        self.assertEqual(typed, [])
+        self.assertEqual(self.cancelled, [])
+        self.assertTrue(self._still_open())
+        # ページを開き直しても、状態の口から写しと理由を読める（コードを送った後は返さない）
+        originals = (rl.accounts.definitions, rl.read_expiry, rl._login_pid)
+        rl.accounts.definitions = lambda: []
+        rl.read_expiry = lambda account=None: {"exists": False}
+        rl._login_pid = self.originals[0]
+        try:
+            login = rl.status()["login"]
+            self.assertTrue(login["active"])
+            self.assertEqual(login["stage"], "idle_timeout")
+            self.assertEqual(login["screen"], result["screen"])
+            rl._state["code_sent"] = True
+            self.assertNotIn("screen", rl.status()["login"])
+        finally:
+            rl.accounts.definitions, rl.read_expiry, rl._login_pid = originals
+
+    def test_url_timeout_keeps_the_login_open_and_code_can_follow(self):
+        """URL が取れなくても手続きは残り、貼り付け欄が出ていればそのままコードを送れる。"""
+        typed = []
+        rl._type = lambda pid, text, enter=True: typed.append(text)
+        sm._wait_state = lambda pid, predicate, timeout: {"status": "idle"}
+        rl._screen = (
+            lambda pid: ["────"] + [f"row {i}" for i in range(30)] + PASTE_SCREEN
+        )
+        originals = (
+            rl.POLL_SEC,
+            rl.URL_TIMEOUT_SEC,
+            rl.CODE_TIMEOUT_SEC,
+            rl.read_expiry,
+        )
+        rl.POLL_SEC, rl.URL_TIMEOUT_SEC, rl.CODE_TIMEOUT_SEC = 0.01, 0.05, 0.05
+        rl.read_expiry = lambda account=None: {"exists": True, "refresh_expires_at": 1}
+        try:
+            result = rl.start()
+            self.assertIsNone(result["url"])
+            self.assertEqual(result["stage"], "url_timeout")
+            self.assertIn("row 0", result["screen"])
+            self.assertEqual(result["screen"][-1], PASTE_SCREEN[-1])
+            self.assertTrue(self._still_open())
+            self.assertEqual(self.cancelled, [])
+            # 開いたままの手続きへ、そのままコードを送れる（貼り付け欄に1回だけ打つ）
+            rl._login_pid = self.originals[0]
+            outcome = rl.submit_code(CODE)
+        finally:
+            rl.POLL_SEC, rl.URL_TIMEOUT_SEC, rl.CODE_TIMEOUT_SEC, rl.read_expiry = (
+                originals
+            )
+        self.assertEqual(typed, ["/login", CODE])
+        self.assertFalse(outcome["ok"])  # 期限は延びない代役なので成功とは言わない
+        self.assertEqual(self.cancelled, [os.getpid()])
+
+    def test_typing_failure_keeps_the_login_open(self):
+        def fail(pid, text, enter=True):
+            raise rl.ReloginError("ログイン用の claude へ打ち込めませんでした（busy）")
+
+        rl._type = fail
+        sm._wait_state = lambda pid, predicate, timeout: {"status": "idle"}
+        rl._screen = lambda pid: ["> "]
+        result = rl.start()
+        self.assertIsNone(result["url"])
+        self.assertEqual(result["stage"], "error")
+        self.assertIn("打ち込めませんでした", result["note"])
+        self.assertEqual(result["screen"], [">"])  # 行末の空白は落とす
+        self.assertEqual(self.cancelled, [])
+
+    def test_login_process_gone_is_an_error_with_screen(self):
+        """ログイン用の claude が途中で終わっていたら、続けられないので閉じてエラーにする。"""
+        original_alive = rl._alive
+        rl._alive = lambda pid, create_time: False
+        sm._wait_state = lambda pid, predicate, timeout: None
+        rl._screen = lambda pid: ["bye"]
+        try:
+            with self.assertRaises(rl.ReloginError) as ctx:
+                rl.start()
+        finally:
+            rl._alive = original_alive
+        self.assertEqual(ctx.exception.screen, ["bye"])
         # 起こした手続き（代役の pid＝この試験のプロセス）だけを閉じる指定になっていること
         self.assertEqual(self.cancelled, [os.getpid()])
 

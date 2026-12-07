@@ -32,6 +32,40 @@ import session_manager as sm
 # claude の代役。テストでは本物を起こさず、ただ眠るだけの python を使う
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]
 
+# Windows でしか走らない試験の印（creationflags・taskkill・schtasks・トークン・セッション番号を本物で使う）。
+# 束の Linux では飛ばす（伝言 webapp-b1-a5da の B1・数えは test_filer の印と合わせて
+# docs/investigation_inventory_bundle_migration_2026-11-16.md の6節）
+WINDOWS_ONLY = unittest.skipIf(
+    sys.platform != "win32",
+    "Windows でしか走らない（本物のプロセス・タスク・トークンを使う）",
+)
+
+
+@WINDOWS_ONLY
+class WintypesMirrorTest(unittest.TestCase):
+    """session_input_sender の wt（wintypes の写し）が本物の ctypes.wintypes と同じ型か。
+
+    写しは Linux でも読み込めるように置いたもの。型がずれると Windows の打鍵が静かに壊れるので固定する。
+    """
+
+    def test_mirror_matches_wintypes(self):
+        import ctypes.wintypes as real
+
+        for name in ("BOOL", "WORD", "WCHAR", "DWORD", "HANDLE"):
+            with self.subTest(name=name):
+                # wintypes の型は ctypes の型の別名なので、同じ型そのものであること
+                self.assertIs(
+                    getattr(session_input_sender.wt, name), getattr(real, name)
+                )
+
+    def test_session_manager_structs_have_windows_sizes(self):
+        """遅れて作る構造体が、Windows の定義どおりの大きさか（64 ビットの値）。"""
+        structs = sm._win_structs()
+        self.assertEqual(sm.ctypes.sizeof(structs.StartupInfo), 104)
+        self.assertEqual(sm.ctypes.sizeof(structs.ProcessInformation), 24)
+        self.assertEqual(sm.ctypes.sizeof(structs.SidAndAttributes), 16)
+        self.assertIs(sm._win_structs(), structs)
+
 
 def _kill_quietly(pid):
     """後片付け用。すでに死んでいてもエラーにしない。"""
@@ -40,6 +74,7 @@ def _kill_quietly(pid):
     )
 
 
+@WINDOWS_ONLY
 class TestSpawnDetached(unittest.TestCase):
     """_spawn_detached が親子の鎖を本当に切っているかを実挙動で検証する。"""
 
@@ -237,6 +272,7 @@ class TestLaunchSessionArgv(unittest.TestCase):
         self.captured = {"route": route, "argv": argv, "run_level": run_level}
         return os.getpid()
 
+    @WINDOWS_ONLY
     def test_elevation_goes_through_task_with_run_level(self):
         """本アプリと違う権限を指定したら、同じセッションでもタスク経由で RunLevel を決める。
         本アプリと同じ権限なら、タスク（セッション0では S4U）を通さず二段起動にする。"""
@@ -400,6 +436,7 @@ class TestLaunchSessionArgv(unittest.TestCase):
             ],
         )
 
+    @WINDOWS_ONLY
     def test_same_session_uses_direct_spawn(self):
         """本アプリと同じセッションを指定したら、タスクを経由しない。"""
         current = str(sm.process_win_session(os.getpid()))
@@ -425,6 +462,7 @@ class TestLaunchSessionArgv(unittest.TestCase):
 class TestElevation(unittest.TestCase):
     """権限（昇格）の読み取りとタスク定義の RunLevel。"""
 
+    @WINDOWS_ONLY
     def test_own_process_elevation_is_readable(self):
         self.assertIn(sm.process_elevation(os.getpid()), (True, False))
 
@@ -595,6 +633,7 @@ class TestResumable(unittest.TestCase):
             sm.validate_resume_target(self.CWD, sid)
 
 
+@WINDOWS_ONLY
 class TestSpawnRestricted(unittest.TestCase):
     """SAFER の「通常の利用者」トークンで起こせるかを実挙動で検証する（眠るだけの python）。"""
 
@@ -618,6 +657,32 @@ class TestSpawnRestricted(unittest.TestCase):
         finally:
             _kill_quietly(pid)
         self.assertEqual(set(os.listdir(sm.TASK_LAUNCH_DIR)) - before, set())
+
+    def test_timeout_terminates_launcher(self):
+        """時間切れのとき、応答を書かない起動役を止めてから断る（残すと常駐に残る）。"""
+        # 一時フォルダは昇格した側の持ち物で、通常権限の起動役から読めない（終了コード2で終わる）。
+        # 起動役が依頼を読む置き場（conftest が試験専用へ向ける）へ眠る台本を置く
+        os.makedirs(sm.TASK_LAUNCH_DIR, exist_ok=True)
+        hanging = os.path.join(sm.TASK_LAUNCH_DIR, "hanging_launcher.py")
+        with open(hanging, "w", encoding="utf-8") as f:
+            f.write("import time\ntime.sleep(120)\n")
+        originals = (sm.TASK_LAUNCHER_SCRIPT, sm.TASK_LAUNCH_TIMEOUT_SEC)
+        sm.TASK_LAUNCHER_SCRIPT, sm.TASK_LAUNCH_TIMEOUT_SEC = hanging, 3
+        try:
+            with self.assertRaises(sm.SessionError) as caught:
+                sm._spawn_restricted(SLEEPER, os.getcwd())
+            self.assertIn("秒以内に完了しませんでした", str(caught.exception))
+            time.sleep(1.0)
+            left = []
+            for proc in psutil.process_iter(["pid", "cmdline"]):
+                if hanging in (proc.info["cmdline"] or []):
+                    left.append(proc.info["pid"])
+            for pid in left:
+                _kill_quietly(pid)
+            self.assertEqual(left, [], "時間切れの起動役が残っている")
+        finally:
+            sm.TASK_LAUNCHER_SCRIPT, sm.TASK_LAUNCH_TIMEOUT_SEC = originals
+            os.remove(hanging)
 
     def test_standard_to_other_session0_is_refused(self):
         """別のセッション0へ「通常」は S4U で昇格したままになるので、起こさずに断る。"""
@@ -643,6 +708,7 @@ class TestSpawnRestricted(unittest.TestCase):
         self.assertEqual(called, [])
 
 
+@WINDOWS_ONLY
 class TestSpawnViaTask(unittest.TestCase):
     """使い捨てタスク経由で、指定の Windows セッションに起動できるかを実挙動で検証する。
     （セッション1はデスクトップにログオンしている必要がある）"""
@@ -668,7 +734,8 @@ class TestSpawnViaTask(unittest.TestCase):
         self.assertIsNone(proc.parent(), "起動役が生き残っている")
 
     @unittest.skipUnless(
-        sm.process_elevation(os.getpid()),
+        # Windows 以外では読み込みの段で Windows API を呼ばない（クラスの印より先に評価される）
+        sys.platform == "win32" and sm.process_elevation(os.getpid()),
         "セッション0（S4U）のタスクの登録には管理者権限が要る"
         "（2026-10-11 実測: 通常権限からはアクセス拒否。本番の本アプリは昇格して動く）",
     )
@@ -1212,6 +1279,7 @@ class TestLaunchedRegistry(unittest.TestCase):
             if os.path.exists(path):
                 os.remove(path)
 
+    @WINDOWS_ONLY
     def test_recorded_process_is_recognized(self):
         pid = sm._spawn_detached(SLEEPER, os.getcwd(), sm.sanitize_env())
         self._cleanup_pids.append(pid)
@@ -1225,6 +1293,7 @@ class TestLaunchedRegistry(unittest.TestCase):
             json.dump({str(os.getpid()): {"create_time": 1.0}}, f)
         self.assertFalse(sm.is_launched_by_app(os.getpid()))
 
+    @WINDOWS_ONLY
     def test_dead_entries_are_pruned(self):
         pid = sm._spawn_detached(SLEEPER, os.getcwd(), sm.sanitize_env())
         self._cleanup_pids.append(pid)
@@ -1240,6 +1309,7 @@ class TestLaunchedRegistry(unittest.TestCase):
         sm.is_session_alive = lambda state: True
         return originals
 
+    @WINDOWS_ONLY
     def test_detached_session_can_be_adopted(self):
         """親の居ない（切り離して起こされた）子は台帳に取り込め、記録に adopted が残る。"""
         pid = sm._spawn_detached(SLEEPER, os.getcwd(), sm.sanitize_env())
@@ -1256,6 +1326,7 @@ class TestLaunchedRegistry(unittest.TestCase):
         with open(self._path, "r", encoding="utf-8") as f:
             self.assertTrue(json.load(f)[str(pid)]["adopted"])
 
+    @WINDOWS_ONLY
     def test_session_with_live_parent_is_not_adopted(self):
         """親が生きている（ターミナルから起こされた）相手は取り込まない。"""
         proc = subprocess.Popen(SLEEPER)
@@ -1268,6 +1339,7 @@ class TestLaunchedRegistry(unittest.TestCase):
             sm._read_state, sm.is_session_alive = originals
         self.assertFalse(sm.is_launched_by_app(proc.pid))
 
+    @WINDOWS_ONLY
     def test_registry_is_read_from_disk(self):
         """台帳はファイルにあり、アプリの再起動（メモリの消失）では消えない。"""
         pid = sm._spawn_detached(SLEEPER, os.getcwd(), sm.sanitize_env())

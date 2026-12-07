@@ -2,7 +2,7 @@
 """人の手を待つこと・自動で送れなかったことを、ユーザーではなく管理役へ知らせる（2026-11-01・伝言 49cc8aa92134 の (b)）。
 
 ユーザー（原文・10-31）「bは私に言わないで。管理役とか内部でなんとかするべき」。
-本アプリが見つけた次のことを、管理役宛ての伝言（host_pc の送り箱・claude_send.py の put）に置く。
+本アプリが見つけた次のことを、管理役宛ての伝言（host_pc の送り箱・notify_tool.py の put）に置く。
 ntfy の人のトピックへは送らない。
 
     - 許可待ち・答え待ち（状態ファイルで確かめたもの）が permission_wait_minutes 分続いた子
@@ -12,11 +12,11 @@ ntfy の人のトピックへは送らない。
       （send_history の聞き手。作業中・書きかけで後回しにしただけのものは数えない）
 
 同じこと（種類と鍵の組）は一度だけ知らせる。知らせは溜めて、MIN_INTERVAL_SEC に1通へまとめる
-（管理役の入力欄を埋めないため。本文は claude_send の上限 2000 字に収める）。
-送り箱へ置くだけで、ssh も答えの待ちもしない（運ぶのは常駐の mail_follower）。
+（管理役の入力欄を埋めないため。本文は notify_tool の上限 2000 字に収める）。
+送り箱へ置くだけで、ssh も答えの待ちもしない（運ぶのは常駐の relay_daemon）。
 
 設定 liaison（受けるたびに読む・再起動は要らない）:
-    tool: claude_send.py の絶対パス（空なら知らせない。公開の木・ほかの機械では空のまま）
+    tool: notify_tool.py の絶対パス（空なら知らせない。公開の木・ほかの機械では空のまま）
     from: 送り主の名前（既定 claude-web-app）・to: 宛先の役（既定 管理役）
     permission_wait_minutes: 許可待ちを知らせるまでの分（既定 10）
 """
@@ -46,7 +46,7 @@ BATCH_SEC = 30
 RETRY_SEC = 5 * 60
 # 溜める上限（古いものから捨てる）
 MAX_PENDING = 200
-# 1通の本文の上限（claude_send.MAX_TEXT と同じ）
+# 1通の本文の上限（notify_tool.MAX_TEXT と同じ）
 MAX_TEXT = 2000
 # 一度知らせた鍵を覚えておく日数。週の枠は見つけてから頼めなくなるまで最大7日＋6時間空くので、それより長く
 # （quota_resume が頼まなかったときに見つけたときと同じ鍵で知らせ直し、覚えていれば二度は送らないため・2026-11-02）
@@ -96,7 +96,7 @@ class Liaison:
         self._state_file = state_file
         # 設定を読む関数（試験で差し替える）
         self.settings_loader = settings_loader or (lambda: {})
-        # tool のパス → claude_send のモジュール（試験で差し替える）
+        # tool のパス → notify_tool のモジュール（試験で差し替える）
         self.tool_loader = tool_loader or _load_tool
         self._lock = threading.Lock()
         self._state = self._load()
@@ -252,7 +252,7 @@ class Liaison:
                 raise ValueError(why)
             follower = tool.load_follower()
             if follower is None:
-                raise RuntimeError("常駐（mail_follower）を読めません")
+                raise RuntimeError("常駐（relay_daemon）を読めません")
             path = tool.put(follower.SPOOL, sender, to, text)
         except Exception as e:
             with self._lock:
@@ -318,13 +318,13 @@ _tools = {}
 
 
 def _load_tool(path):
-    """claude_send.py をパスから読む（読めたものは使い回す）。"""
+    """notify_tool.py をパスから読む（読めたものは使い回す）。"""
     module = _tools.get(path)
     if module is not None:
         return module
     if not os.path.isfile(path):
         raise FileNotFoundError(f"liaison.tool がありません: {path}")
-    spec = importlib.util.spec_from_file_location("claude_send_for_liaison", path)
+    spec = importlib.util.spec_from_file_location("notify_tool_for_liaison", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     _tools[path] = module

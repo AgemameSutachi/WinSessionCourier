@@ -2,7 +2,7 @@
 """別の機械で動かすための設定と入口の守りの試験。
 
 access_guard（接続元の絞り込み・合言葉）、本体の before_request と Socket.IO の接続の確かめ、
-置き場・機械名・Origin の設定、一斉指示の定型文、配る束（make_bundle）を見る。
+置き場・機械名・Origin の設定、一斉指示の定型文を見る（配る束は test_make_bundle.py）。
 
 実行方法:
     <python> -m pytest tests  （conftest.py の差し替えが効くよう pytest で）
@@ -13,7 +13,6 @@ import os
 import sys
 import tempfile
 import unittest
-import zipfile
 from unittest import mock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,7 +20,6 @@ sys.path.insert(0, PROJECT_ROOT)
 
 import access_guard
 import broadcaster
-import make_bundle
 
 TOKEN = "correct-horse-battery-staple"
 
@@ -149,6 +147,14 @@ class TestAppAccess(unittest.TestCase):
         res = self.get("/history?token=wrong-but-long-enough", "100.1.2.3")
         self.assertEqual(res.status_code, 401)
         self.assertNotIn("wrong-but-long-enough", res.get_data(as_text=True))
+
+    def test_login_page_shows_app_name(self):
+        # 入口の画面の題と見出しは APP_NAME から出す（名前の置き場を1つにする・差し込み忘れの印を残さない）
+        self.app.guard = access_guard.AccessGuard(token=TOKEN)
+        body = self.get("/history", "100.1.2.3").get_data(as_text=True)
+        self.assertIn(f"<title>{self.app.APP_NAME}（", body)
+        self.assertIn(f"<h1>{self.app.APP_NAME}（", body)
+        self.assertNotIn("{app_name}", body)
 
     def test_token_in_url_sets_cookie_and_strips_it(self):
         self.app.guard = access_guard.AccessGuard(token=TOKEN)
@@ -622,45 +628,6 @@ class TestPresetMessage(unittest.TestCase):
         self.assertEqual(broadcaster.preset_message("unknown", "x"), "")
 
 
-class TestMakeBundle(unittest.TestCase):
-    def test_excluded(self):
-        self.assertTrue(make_bundle.is_excluded("config/settings.json"))
-        self.assertTrue(make_bundle.is_excluded("projects/a/b.py"))
-        self.assertFalse(make_bundle.is_excluded("docs/config/x.md"))
-        self.assertFalse(make_bundle.is_excluded("request_self_clear.py"))
-
-    def test_build_from_head(self):
-        # ZIP で落とした木（.git が無い）では束を作れないので飛ばす
-        if not os.path.exists(os.path.join(make_bundle.BASE_DIR, ".git")):
-            self.skipTest("git の作業ツリーではない")
-        with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "system_update.zip")
-            # HEAD にまだ無いファイル（作業中に足したもの）で落ちないよう、必須の並びを絞る
-            with mock.patch.object(
-                make_bundle,
-                "REQUIRED_FILES",
-                ("claude-web-app.py", "request_self_clear.py"),
-            ):
-                names = make_bundle.build_bundle(out)
-            self.assertFalse(os.path.exists(out + ".tmp"))
-            with zipfile.ZipFile(out) as z:
-                listed = z.namelist()
-                self.assertEqual(z.read("update_target.txt").decode(), "claude-web-app")
-                self.assertTrue(z.read("commit_message.txt").decode().strip())
-        self.assertIn("request_self_clear.py", listed)
-        self.assertIn("claude-web-app.py", listed)
-        self.assertFalse([n for n in listed if n.startswith(("config/", "projects/"))])
-        self.assertEqual(len(names) + 2, len(listed))
-
-    def test_missing_required_file_stops(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "b.zip")
-            with mock.patch.object(make_bundle, "REQUIRED_FILES", ("no-such.py",)):
-                with self.assertRaises(make_bundle.BundleError):
-                    make_bundle.build_bundle(out)
-            self.assertEqual(os.listdir(tmp), [])
-
-
 class TestCrossOrigin(unittest.TestCase):
     """印（クッキー）で通した GET 以外の要求は、同じオリジンからだけ受け付ける。"""
 
@@ -799,6 +766,27 @@ class TestCrossOrigin(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 401)
         self.assertEqual(res.get_json()["code"], "unauthorized")
+
+
+class TestStateDirLine(unittest.TestCase):
+    """起動の案内の置き場の1行（向け直し中なら server.log で分かるように書き添える）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app_module = load_app_module()
+
+    def test_redirected_dir_is_marked(self):
+        # 試験では conftest が一時フォルダへ向けている＝向け直し中と書き添える
+        line = self.app_module.state_dir_line()
+        self.assertIn(self.app_module.sm.APP_STATE_DIR, line)
+        self.assertIn("向け直し中", line)
+        self.assertIn(self.app_module.app_state.ENV_STATE_DIR, line)
+
+    def test_real_dir_is_plain(self):
+        # 本物の置き場なら、パスだけ（文字列を差し替えるだけで書き込みはしない）
+        real = self.app_module.app_state.REAL_STATE_DIR
+        with mock.patch.object(self.app_module.sm, "APP_STATE_DIR", real):
+            self.assertEqual(self.app_module.state_dir_line(), real)
 
 
 if __name__ == "__main__":

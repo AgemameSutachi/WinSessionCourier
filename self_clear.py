@@ -14,9 +14,13 @@ claude.exe の子なので、加えて「本体の会話記録に、この道具
 
 予約の後に新しい仕事（人の発言・ほかのセッションからの連絡・タスクの通知）が
 会話記録に載ったら、引き継ぎが古くなるので送らずに終える（superseded）。
-人の最後の発言から HUMAN_QUIET_SEC（10分）たつまでは送らずに待つ（人と話している最中に
-区切らない。2026-10-16 ある子が人と話している最中に自分の予約で区切られた・
-利用者の決定 2026-10-20）。
+送る直前の猶予は2段: 発火の時点から遡って10分以内に人の発言があれば入力待ちが60秒続くまで、
+無ければ10秒で送る（grace_for・2026-11-21 依頼 e15c9ec5be35 の原文「発言がある時は1分、ないときは
+10秒／発言がある時というのは、10分以内に会話していた場合」。前の「人の発言から10分は送らない」待ちは
+原文と食い違うので外した。人と話している最中の予約は、人が話せば superseded で取りやめになる）。
+人の発言は last_human_epoch の1か所で数える（会話記録の人の発言と 5002 の画面からの送信。
+/clear の前の会話・同じ作業場の別のセッションも見る）。自動の区切り（auto_clear）は見分け
+（is_human_utterance・screen_send_epochs）だけを共にし、いまの会話と画面の送信を見る。
 人の書きかけは消さない（入力欄に文字があれば送らずに終える）。
 
 予約はメモリにだけ置く（アプリが再起動すると待ち中の予約は消える。消えても
@@ -26,6 +30,7 @@ claude.exe の子なので、加えて「本体の会話記録に、この道具
 
 import datetime
 import json
+import math
 import os
 import re
 import threading
@@ -78,10 +83,33 @@ AUTO_RESUME_TEXT = (
     "無ければ次の依頼を待ってください。"
 )
 
-# 人の最後の発言から、これだけたつまでは区切らない（秒）。auto_clear の当たりにも使う
+# 送る直前の猶予の2段（2026-11-16・ユーザーの依頼 e15c9ec5be35「直近10分に人の発言があれば1分・
+# 無ければ10秒」）。入力待ちが IDLE_STABLE_SEC 続いた判定時点で、そのセッションに直近
+# RECENT_HUMAN_WINDOW_SEC 以内の人の発言があれば、入力待ちが GRACE_RECENT_HUMAN_SEC 続くまで待つ
+# （人がその窓で読んでいる・書き始める直前に区切らない。11-16 ある子）。値は設定で替えられる
+# （grace_idle_sec・grace_recent_human_sec・recent_human_window_sec）
+GRACE_RECENT_HUMAN_SEC = 60
+RECENT_HUMAN_WINDOW_SEC = 600
+# 長い猶予を選んだとき、待ちの上限を「猶予の終わり＋これ」まで延ばす（秒）
+GRACE_DEADLINE_MARGIN_SEC = 5
+# 5002 の画面から人が送った文を探す、送った履歴の末尾の大きさ（バイト）
+SEND_HISTORY_TAIL_BYTES = 512 * 1024
+
+# 子が自分で頼む区切りを断る作業場（設定 self_clear_refuse_projects・作業場のフォルダ名か名前）に返す文。
+# 2026-11-29・依頼 9358567adc00（管理役の伝言 f0ae5719a92d）: ある子が自分で区切った回が 11-27 に40回で、
+# 宣言の撤退の線「1日10回超」に当たったため。断った回は記録に outcome refused で残す（日ごとに数える）
+REFUSED_PROJECT_TEXT = (
+    "このプロジェクトは自分で区切りを頼めない設定です（claude-web-app の設定 self_clear_refuse_projects）。"
+    "区切りは使わず、このまま作業を続けてください。文脈が足りなくなったら自動の要約に任せてください。"
+    "依頼が片付くたびに区切る決まりがあっても、この作業場では打たなくてかまいません"
+)
+REFUSED_PROJECT_DETAIL = (
+    "区切りの対象外のプロジェクト（設定 self_clear_refuse_projects）"
+)
+
+# 人の最後の発言から、これだけたつまでは自動の区切りを頼まない（秒・auto_clear の当たりで使う）。
+# 頼んだ後の発火の猶予（grace_for）とは別の歯止め
 HUMAN_QUIET_SEC = 600
-# 人の発言の待ちが明けてから送るまでの余裕（秒）。待ちの上限がこれより先に来ないよう延ばす
-HUMAN_QUIET_GRACE_SEC = 300
 
 # 本アプリが打鍵で送る自動の文の頭。会話記録には人の発言（origin.kind=human）として載るので
 # （2026-10-20 実測: 全プロジェクトの会話記録で 407件すべて origin.kind=human）、人の発言から外す。
@@ -90,6 +118,8 @@ AUTOMATED_PREFIXES = (
     "区切りの /clear が済みました。",
     "自動の区切りの /clear が済みました。",
     "自動の区切りです。",
+    # 止める前に子へ自分の Chrome のタブを閉じさせる文（session_manager.STOP_CLOSE_TABS_TEXT・README 5.32節）
+    "止める前の準備です",
 )
 
 # --- 設定（config/settings.json）----------------------------------------------
@@ -176,6 +206,20 @@ def _text_head(template, marks):
     return template[:cut]
 
 
+def _seconds(settings, key, default, warnings):
+    """秒数の設定を読む（0 以上の数。NaN・負・数でない値は既定に戻し、理由を warnings に足す）。"""
+    if key not in settings:
+        return default
+    try:
+        value = float(settings.get(key))
+        if not (value >= 0 and math.isfinite(value)):  # NaN・負・無限大は既定
+            raise ValueError
+    except (TypeError, ValueError):
+        warnings.append(f"{key} が使えないので既定の秒数（{default}）を使います")
+        return default
+    return value
+
+
 def _template(settings, key, default, required, marks, warnings):
     """差し替えの文を読む。使えなければ既定に戻し、理由を warnings に足す。
 
@@ -220,7 +264,8 @@ def text_config(settings=None):
     Returns:
         dict: handoff_file / handoff_fallback（None なら後ろ盾なし）/ create_handoff_file /
         resume_text / auto_resume_text（{path} に引き継ぎのパス）/ request_text /
-        request_background_text（{count}）/ idle_stable_sec / automated_prefixes /
+        request_background_text（{count}）/ idle_stable_sec（人の発言が無いときの猶予）/
+        grace_recent_human_sec / recent_human_window_sec / automated_prefixes /
         resume_heads / warnings
     """
     if settings is None:
@@ -292,13 +337,19 @@ def _build_text_config(settings):
             "auto_clear_request_background_text が文字列でないので既定の文を使います"
         )
         background_text = auto_clear.TRIGGER_BACKGROUND_TEXT
-    try:
-        idle_stable = float(settings.get("self_clear_idle_stable_sec", IDLE_STABLE_SEC))
-        if not idle_stable >= 0:  # NaN・負は既定
-            raise ValueError
-    except (TypeError, ValueError):
-        warnings.append("self_clear_idle_stable_sec が使えないので既定の秒数を使います")
-        idle_stable = IDLE_STABLE_SEC
+    # 人の発言が無いときの猶予。grace_idle_sec が無ければ前からの self_clear_idle_stable_sec を読む
+    idle_key = (
+        "grace_idle_sec"
+        if "grace_idle_sec" in settings
+        else "self_clear_idle_stable_sec"
+    )
+    idle_stable = _seconds(settings, idle_key, IDLE_STABLE_SEC, warnings)
+    grace_recent = _seconds(
+        settings, "grace_recent_human_sec", GRACE_RECENT_HUMAN_SEC, warnings
+    )
+    recent_window = _seconds(
+        settings, "recent_human_window_sec", RECENT_HUMAN_WINDOW_SEC, warnings
+    )
     # 自動の文の頭: 既定の頭に、差し替えた文の頭を足す（過去の会話記録の既定の文も見分け続ける）
     prefixes = list(AUTOMATED_PREFIXES)
     for text, marks in (
@@ -323,10 +374,28 @@ def _build_text_config(settings):
         "request_text": request_text,
         "request_background_text": background_text,
         "idle_stable_sec": idle_stable,
+        "grace_recent_human_sec": grace_recent,
+        "recent_human_window_sec": recent_window,
+        "refuse_projects": _project_names(
+            settings, "self_clear_refuse_projects", warnings
+        ),
         "automated_prefixes": tuple(prefixes),
         "resume_heads": tuple(heads),
         "warnings": warnings,
     }
+
+
+def _project_names(settings, key, warnings):
+    """作業場のフォルダ名か名前の並び（小文字・重なりなし・並べた tuple）。並びでなければ空。"""
+    value = settings.get(key)
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        warnings.append(f"{key} が名前の並びでないので空として扱います")
+        return ()
+    return tuple(
+        sorted({n.strip().lower() for n in value if isinstance(n, str) and n.strip()})
+    )
 
 
 def automated_prefixes():
@@ -373,6 +442,8 @@ def resume_text_for(path, auto=False):
 
 # /clear だけ済んで本文が届かなかったとき、本文だけを送り直す回数
 RESEND_ATTEMPTS = 3
+# /clear だけ済んだとき、待ちの上限を「いま＋入力待ちの猶予＋これ」まで延ばす（秒）
+RESEND_DEADLINE_MARGIN_SEC = 60
 
 # 本体の会話記録に、この道具を呼ぶ tool_use があるかを探す範囲（末尾のバイト数）と、
 # 道具を呼ぶコマンドの目印
@@ -438,8 +509,11 @@ PUBLIC_KEYS = (
     "handoff_source",
     "requested_at",
     "deadline",
-    "quiet_until",
     "auto",
+    # 送る直前に選んだ猶予（秒）と、そのとき見た直近の人の発言の時刻（無ければ None）。
+    # 2段の効き目を数えるため記録に残す（2026-11-21・依頼 e15c9ec5be35。前の quiet_until の代わり）
+    "grace_sec",
+    "last_human_at",
 )
 
 
@@ -799,30 +873,188 @@ def record_epoch(record):
         return None
 
 
-def last_human_epoch(session_id):
-    """本体の会話記録の最後の人の発言の epoch 秒（無ければ None）。
+def _human_epochs_in(path, since=None):
+    """会話記録の1本から、人の発言の時刻を返す（since があればそれ以後だけ・「human」を含む行だけを読む）。
 
-    末尾だけを見ると、道具の大きな結果が続いたときに10分以内の発言を見落とすので、
-    記録を全部読む（予約のときに1回だけ。「human」を含む行だけを JSON として読む）。
+    末尾だけを見ると、道具の大きな結果が続いたときに10分以内の発言を見落とすので、記録を全部読む。
     """
-    latest = None
-    for path in sm._transcript_paths(session_id):
+    found = []
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return found
+    with f:
+        for line in f:
+            if b"human" not in line:
+                continue
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            at = human_utterance_epoch(record)
+            if at is not None and (since is None or at >= since):
+                found.append(at)
+    return found
+
+
+def _recent_transcripts(session_id, since):
+    """いまの会話の記録と、同じフォルダで since 以後に書かれた会話の記録のパス。
+
+    /clear の前の会話（同じプロセスの前の会話番号）の人の発言も拾うため、フォルダごと見る
+    （11-16 ある子: 人の発言は /clear の前の会話に載っていた）。同じ作業場で動く別のセッションの
+    発言も拾うが、待ちが長くなるだけ（安全側）。サブエージェントの記録（<id>/subagents/）は見ない。
+    """
+    paths = list(sm._transcript_paths(session_id))
+    for folder in {os.path.dirname(p) for p in paths}:
         try:
-            f = open(path, "rb")
+            names = os.listdir(folder)
         except OSError:
             continue
-        with f:
-            for line in f:
-                if b"human" not in line:
-                    continue
-                try:
-                    record = json.loads(line.decode("utf-8"))
-                except (ValueError, UnicodeDecodeError):
-                    continue
-                at = human_utterance_epoch(record)
-                if at is not None and (latest is None or at > latest):
-                    latest = at
-    return latest
+        for name in names:
+            path = os.path.join(folder, name)
+            if not name.endswith(".jsonl") or path in paths:
+                continue
+            try:
+                if os.path.getmtime(path) >= since:
+                    paths.append(path)
+            except OSError:
+                continue
+    return paths
+
+
+# 送った履歴から拾った画面の送信の覚え（ファイルの大きさと更新時刻が変わったときだけ読み直す。
+# 自動の区切りの見回りが全部の子について毎回引くため）
+_screen_cache = {"key": None, "by_pid": {}}
+_screen_lock = threading.Lock()
+
+
+def _read_screen_sends(path):
+    """送った履歴の末尾から、画面（source=screen）の宛先1つの送信を pid → [epoch 秒] にまとめる。"""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - SEND_HISTORY_TAIL_BYTES))
+            data = f.read()
+    except OSError:
+        return {}
+    by_pid = {}
+    for line in data.splitlines():
+        if b'"screen"' not in line:
+            continue
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(entry, dict) or entry.get("source") != "screen":
+            continue
+        # 宛先が1つの送信（target が dict）だけを見る。一斉指示（target は名前の並び）は数えない。
+        # 許可カードへの答え・起動・再開など入力欄の文でない画面の操作も、人がそこに居る印として数える（安全側）
+        target = entry.get("target")
+        if not isinstance(target, dict):
+            continue
+        try:
+            pid = int(target.get("pid"))
+            at = datetime.datetime.fromisoformat(str(entry.get("ts"))).timestamp()
+        except (TypeError, ValueError):
+            continue
+        by_pid.setdefault(pid, []).append(at)
+    return by_pid
+
+
+def screen_send_epochs(pid):
+    """5002 の画面から人がこの pid へ送った時刻の一覧（送った履歴の source=screen）。
+
+    受け箱で届く文は会話記録に origin.kind=plugin で載り、人の送信と機械の送り込みを
+    会話記録だけでは見分けられない（2026-11-16 実測）。画面の送信には目印のヘッダーが付き、
+    送った履歴に source=screen で残るので、こちらで数える（管理役・道具の送信は api・machine:*）。
+    送った履歴は今のファイルの末尾（SEND_HISTORY_TAIL_BYTES）だけを見る。
+    """
+    path = send_history.HISTORY_FILE
+    try:
+        stat = os.stat(path)
+        key = (path, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return []
+    with _screen_lock:
+        if _screen_cache["key"] != key:
+            _screen_cache["by_pid"] = _read_screen_sends(path)
+            _screen_cache["key"] = key
+        try:
+            return list(_screen_cache["by_pid"].get(int(pid), ()))
+        except (TypeError, ValueError):
+            return []
+
+
+def last_human_epoch(session_id, pid=None, since=None, until=None):
+    """そのセッションへ人が発言した最後の時刻（epoch 秒・無ければ None）。人の発言の見分けはここ1か所。
+
+    送る直前の猶予が使う（自動の区切りは見分けの部品だけを使う）。
+    数えるもの: 会話記録の人の発言（is_human_utterance。origin.kind=human・吸い込まれた発言で、
+    本アプリの自動の文でないもの）と、pid を渡せば 5002 の画面から人が送った文（screen_send_epochs）。
+    管理役・道具・ほかのセッションの送り込み・タスクの通知・一斉指示は数えない。
+
+    Args:
+        session_id: いまの会話の番号
+        pid: セッションのプロセスの番号（省くと画面の送信を見ない）
+        since: これより前の発言は数えない。渡すと、同じフォルダで since 以後に書かれた会話
+            （/clear の前の会話）も見る。省くといまの会話だけを全部読む
+        until: これより後の発言は数えない
+    """
+    if since is None:
+        paths = list(sm._transcript_paths(session_id))
+    else:
+        paths = _recent_transcripts(session_id, since)
+    epochs = []
+    for path in paths:
+        epochs.extend(_human_epochs_in(path, since))
+    if pid is not None:
+        epochs.extend(
+            at for at in screen_send_epochs(pid) if since is None or at >= since
+        )
+    if until is not None:
+        epochs = [at for at in epochs if at <= until]
+    return max(epochs) if epochs else None
+
+
+def grace_for(
+    last_human,
+    now,
+    idle_stable_sec,
+    recent_sec=GRACE_RECENT_HUMAN_SEC,
+    window_sec=RECENT_HUMAN_WINDOW_SEC,
+):
+    """送る直前の猶予（秒）。発火の時点 now から遡って window_sec 以内に人の発言があれば
+    max(recent_sec, idle_stable_sec)、無ければ idle_stable_sec（既定は60秒と10秒）。
+
+    Args:
+        last_human: 人の最後の発言の時刻（epoch 秒・無ければ None）
+        now: 発火の時刻（epoch 秒）
+        idle_stable_sec: 短い方の猶予（設定 grace_idle_sec）
+        recent_sec: 長い方の猶予（設定 grace_recent_human_sec）
+        window_sec: 直近とみなす幅（設定 recent_human_window_sec）
+    """
+    if last_human is not None and now - last_human <= window_sec:
+        return max(recent_sec, idle_stable_sec)
+    return idle_stable_sec
+
+
+def _choose_grace(reservation, session_id, now):
+    """送る直前の猶予（秒）と、直近の人の発言の時刻（無ければ None）を選ぶ。"""
+    short = reservation.get("idle_stable_sec", IDLE_STABLE_SEC)
+    recent = reservation.get("grace_recent_human_sec", GRACE_RECENT_HUMAN_SEC)
+    window = reservation.get("recent_human_window_sec", RECENT_HUMAN_WINDOW_SEC)
+    since = now - window
+    try:
+        last_human = last_human_epoch(
+            session_id, pid=reservation["pid"], since=since, until=now
+        )
+    except Exception as e:  # 読めなくても区切りの流れは止めない（長い方の猶予にする）
+        safe_console.say(
+            f"[SelfClear] 人の発言を確かめられませんでした（長い猶予にします）: {e}",
+            flush=True,
+        )
+        return max(short, recent), None
+    return grace_for(last_human, now, short, recent, window), last_human
 
 
 def validate_handoff(path):
@@ -1016,9 +1248,10 @@ def request_self_clear(caller, handoff, wait_sec=None, start_worker=True):
     """
     state = _identify(caller)
     # 予約が生きているのに「予約されていません」と取り違えさせないよう、
-    # 引き継ぎの確かめより先に重複を断る
+    # 引き継ぎの確かめ・作業場で断るより先に重複を断る
     with _lock:
         _raise_if_reserved(_pending.get(str(state["pid"])))
+    _refuse_if_project_refused(state)
     if handoff is None:
         path, handoff_source = default_handoff(state.get("cwd"))
     else:
@@ -1036,10 +1269,9 @@ def request_self_clear(caller, handoff, wait_sec=None, start_worker=True):
     now = time.time()
     # 取りやめを見る位置を先に取る（記録を読む間に載った発言を、待ちと取りやめのどちらでも落とさない）
     offsets = sm._transcript_sizes(session_id)
-    # 人の最後の発言から HUMAN_QUIET_SEC たつまでは送らない。待ちの上限は、明けてから送れるだけ延ばす
-    last_human = last_human_epoch(session_id)
-    quiet_until = last_human + HUMAN_QUIET_SEC if last_human else 0.0
-    deadline_epoch = max(now + wait, quiet_until + HUMAN_QUIET_GRACE_SEC)
+    # 人の発言で待つかどうかは発火のときに決める（_choose_grace）。予約のときは待ちを入れない
+    deadline_epoch = now + wait
+    cfg = text_config()
     reservation = {
         "pid": pid,
         "create_time": sm._process_create_time(pid),
@@ -1052,13 +1284,15 @@ def request_self_clear(caller, handoff, wait_sec=None, start_worker=True):
         "requested_at": _now_text(),
         "deadline": _epoch_text(deadline_epoch),
         "deadline_epoch": deadline_epoch,
-        # 人の発言から10分たつ時刻（それまでは送らない。待たなくてよければ None）
-        "quiet_until": _epoch_text(quiet_until) if quiet_until > now else None,
-        "quiet_until_epoch": quiet_until,
         # ここより後ろに新しい仕事が載ったら送らない（superseded）
         "offsets": offsets,
-        # 入力待ちがこれだけ続いたら送る（設定 self_clear_idle_stable_sec・予約のときに決める）
-        "idle_stable_sec": text_config()["idle_stable_sec"],
+        # 入力待ちがこれだけ続いたら送る（設定 grace_idle_sec・旧 self_clear_idle_stable_sec・予約のときに決める）。
+        # 直近に人の発言があれば grace_recent_human_sec まで延ばす（送る直前に選ぶ）
+        "idle_stable_sec": cfg["idle_stable_sec"],
+        "grace_recent_human_sec": cfg["grace_recent_human_sec"],
+        "recent_human_window_sec": cfg["recent_human_window_sec"],
+        "grace_sec": None,
+        "last_human_at": None,
     }
     with _lock:
         _raise_if_reserved(_pending.get(str(pid)))
@@ -1079,15 +1313,52 @@ def request_self_clear(caller, handoff, wait_sec=None, start_worker=True):
     safe_console.say(
         f"[SelfClear] reserved pid={pid} name={reservation['name']} "
         f"managed={reservation['managed']} handoff={handoff_source}:{path} "
-        f"until {reservation['deadline']}"
-        + (
-            f" quiet_until {reservation['quiet_until']}（人の発言から10分は送らない）"
-            if reservation["quiet_until"]
-            else ""
-        ),
+        f"until {reservation['deadline']}",
         flush=True,
     )
     return _public(reservation)
+
+
+def _refuse_if_project_refused(state):
+    """設定 self_clear_refuse_projects に当たる作業場で、子が自分で頼んだ区切りなら、記録に残して 403 で断る。
+
+    本アプリが頼んだ自動の区切り（印が残っているもの）は断らない（断るのは子が自分で頼む分だけ）。
+    """
+    # 当たりの判定は自動の区切りの除外と同じ（作業場のフォルダ名か名前・循環を避けて遅れて読む）
+    import auto_clear
+
+    if not auto_clear.is_skipped_project(state, text_config()["refuse_projects"]):
+        return
+    with _lock:
+        entry = _auto_expected.get(str(state.get("pid")))
+        if (
+            entry
+            and entry["session_id"] == state.get("sessionId")
+            and entry["until"] + AUTO_LATE_KEEP_SEC > time.time()
+        ):
+            return
+    now = _now_text()
+    _record(
+        {
+            "pid": state.get("pid"),
+            "create_time": None,
+            "session_id": state.get("sessionId"),
+            "name": state.get("name") or "",
+            "cwd": state.get("cwd") or "",
+            "managed": sm.is_launched_by_app(state.get("pid")),
+            "handoff": None,
+            "handoff_source": None,
+            "requested_at": now,
+            "deadline": None,
+            "auto": False,
+            "grace_sec": None,
+            "last_human_at": None,
+            "outcome": "refused",
+            "detail": REFUSED_PROJECT_DETAIL,
+            "finished_at": now,
+        }
+    )
+    raise SelfClearError(REFUSED_PROJECT_TEXT, code="refused_project", status=403)
 
 
 def _raise_if_reserved(previous):
@@ -1150,7 +1421,7 @@ def _finish(reservation, outcome, detail=""):
 
 
 def _wait_ready(reservation, session_id, sleep, clock, delivered_text=None):
-    """入力待ちが IDLE_STABLE_SEC 続くのを待つ。
+    """入力待ちが猶予の秒数（10秒。直近に人の発言があれば60秒・設定で替えられる）続くのを待つ。
 
     delivered_text を渡すと（/clear 済みで本文を送り直す待ちのとき）、毎回の見回りで
     その本文が新しい会話に載ったかも見て、載っていれば "delivered" を返す
@@ -1164,6 +1435,7 @@ def _wait_ready(reservation, session_id, sleep, clock, delivered_text=None):
     """
     pid = reservation["pid"]
     idle_since = None
+    grace = None
     while True:
         with _lock:
             if _pending.get(str(pid)) is not reservation:
@@ -1196,11 +1468,29 @@ def _wait_ready(reservation, session_id, sleep, clock, delivered_text=None):
                 idle_since = clock()
             elif clock() - idle_since >= reservation.get(
                 "idle_stable_sec", IDLE_STABLE_SEC
-            ) and clock() >= reservation.get("quiet_until_epoch", 0):
-                # 人の最後の発言から10分たつまでは送らない（その間に人が話せば superseded）
-                return None
+            ):
+                if delivered_text:
+                    # /clear 済みで本文を送り直す待ちは短い猶予のまま（会話を空のまま置かない）
+                    return None
+                if grace is None:
+                    # 判定時点で直近に人の発言があれば猶予を延ばす。入力待ちが途切れたら選び直す
+                    grace, last_human = _choose_grace(reservation, session_id, clock())
+                    reservation["grace_sec"] = grace
+                    reservation["last_human_at"] = (
+                        _epoch_text(last_human) if last_human else None
+                    )
+                started = idle_since
+                # 長い猶予の分だけ待ちの上限を延ばす（上限の直前にターンが終わって時間切れにしない・
+                # 評価1周目 中2）
+                need = started + grace + GRACE_DEADLINE_MARGIN_SEC
+                if need > reservation["deadline_epoch"]:
+                    reservation["deadline_epoch"] = need
+                    reservation["deadline"] = _epoch_text(need)
+                if clock() - started >= grace:
+                    return None
         else:
             idle_since = None
+            grace = None
         sleep(POLL_SEC)
 
 
@@ -1309,6 +1599,16 @@ def _watch(reservation, sleep=time.sleep, clock=time.time):
                         cleared = True
                         session_id = getattr(e, "session_id_after", None) or session_id
                         reservation["offsets"] = sm._transcript_sizes(session_id)
+                        # 延ばした上限の間際で /clear が済んでも、本文を送り直す時間を残す
+                        # （会話を空のまま置かない・評価2周目 中1）
+                        need = (
+                            clock()
+                            + reservation.get("idle_stable_sec", IDLE_STABLE_SEC)
+                            + RESEND_DEADLINE_MARGIN_SEC
+                        )
+                        if need > reservation["deadline_epoch"]:
+                            reservation["deadline_epoch"] = need
+                            reservation["deadline"] = _epoch_text(need)
                     resend_failures += 1
                     if (
                         isinstance(e, sm.SessionDraftError)

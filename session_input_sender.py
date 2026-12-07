@@ -34,13 +34,24 @@ session_manager.send_to_session から、**相手と同じ Windows セッショ�
 """
 
 import ctypes
-import ctypes.wintypes as wt
 import json
 import os
 import re
 import sys
 import time
+import types
 import unicodedata
+
+# ctypes.wintypes の、ここで使う型だけを同じ定義で書いたもの。wintypes は Windows 以外では
+# 読み込みで落ちうるため（束の Linux でも画面の読み解きの試験を読み込めるように・伝言 webapp-b1-a5da の B1）。
+# 定義が wintypes と同じことは試験（test_session_manager の WintypesMirrorTest）が Windows で確かめる
+wt = types.SimpleNamespace(
+    BOOL=ctypes.c_long,
+    WORD=ctypes.c_ushort,
+    WCHAR=ctypes.c_wchar,
+    DWORD=ctypes.c_ulong,
+    HANDLE=ctypes.c_void_p,
+)
 
 # 書きかけを消すために送る Ctrl+U の回数
 CLEAR_REPEAT = 20

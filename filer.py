@@ -703,6 +703,23 @@ def save_file(root, rel, text, sha256, backup_root):
             result.update(unchanged=True, backup=None)
             return result
         try:
+            st = os.stat(target)
+        except FileNotFoundError:
+            raise FilerError(
+                "開いた後にファイルが消されたか、名前が変わりました（自分の版は別名で保存できます）",
+                "gone",
+                409,
+            )
+        if _attrs(st) & _ATTR_READONLY or not (st.st_mode & stat_mod.S_IWRITE):
+            # 控えを書く前に断る（書いてから置き換えで断られると、今と同じ中身の控えが残り、
+            # 上限で古い控えが押し出される）。条件は read_file の readonly と同じ
+            # （Linux は書けないファイルでも置き換えられてしまうので、画面の表示とそろえて断る）
+            raise FilerError(
+                "書き込めませんでした（読み取り専用のファイルです。自分の版は別名で保存できます）",
+                "forbidden",
+                403,
+            )
+        try:
             backup = _write_backup(backup_root, root_real, norm_rel, current)
         except OSError as e:
             raise FilerError(
@@ -712,13 +729,18 @@ def save_file(root, rel, text, sha256, backup_root):
             )
         try:
             _atomic_replace(target, data)
-        except PermissionError:
-            raise FilerError(
-                "書き込めませんでした（読み取り専用か、ほかのプログラムが開いています）",
-                "forbidden",
-                403,
-            )
         except OSError as e:
+            # 書けなかった保存の控え（今と同じ中身）は残さない。消せなくても断りの文を優先する
+            try:
+                os.remove(backup)
+            except OSError:
+                pass
+            if isinstance(e, PermissionError):
+                raise FilerError(
+                    "書き込めませんでした（読み取り専用か、ほかのプログラムが開いています）",
+                    "forbidden",
+                    403,
+                )
             raise FilerError(
                 f"書き込めませんでした: {e.strerror or type(e).__name__}", "failed", 500
             )

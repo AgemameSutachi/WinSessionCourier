@@ -8,7 +8,8 @@
 ターンを終えてください」を送る。子が引き継ぎを書いて request_self_clear.py で予約すると、
 あとは self_clear の道（/clear → 「引き継ぎを読み、やりかけがあれば続け、無ければ次の依頼を待って」）で区切られる。
 
-    (1) 大きさ: 応答を終えて止まり（入力待ちが SETTLE_SEC 続き）、文脈が size_tokens を超える
+    (1) 大きさ: 応答を終えて止まり（入力待ちが SETTLE_SEC 続き）、文脈が起点（base_context）から
+        size_growth_tokens を超えて伸びた（起点が分からない会話だけ、文脈が size_tokens を超える）
         （人の発言から human_quiet_minutes 分は当てない＝人がついている会話に割り込まない）
     (2) 止まった時間: 最後の応答から idle_minutes 分たち、文脈が idle_tokens を超える
     どちらも、人の最後の発言から10分（self_clear.HUMAN_QUIET_SEC）は当てない。本アプリが送った
@@ -61,6 +62,10 @@ MODES = ("off", "dry_run", "on")
 DEFAULT_MODE = "dry_run"
 
 # 既定の閾値（設定で替えられる）
+# 大きさの規則の線: 起点（base_context）からの伸び。束の役の交代の線に合わせ、host_pc の重さのフックの
+# 伸び10万（長い1ターンの中の歯止め）より小さく保つ（2026-11-21・依頼 f06b029569b0）
+DEFAULT_SIZE_GROWTH_TOKENS = 60_000
+# 起点が分からない会話だけに使う絶対値
 DEFAULT_SIZE_TOKENS = 100_000
 DEFAULT_IDLE_TOKENS = 50_000
 DEFAULT_IDLE_MINUTES = 50
@@ -109,14 +114,15 @@ POLL_SEC = 60
 # {python}・{tool}・{port}。{command} か {tool} のどちらかが要る
 TRIGGER_TEXT = (
     "自動の区切りです。引き継ぎを書いて予約し、ターンを終えてください。"
-    "(1) 下の --handoff のファイルに、次の会話がそれだけ読めば続けられるよう、"
+    "(1) 下の --handoff のファイルに、次の会話がそれだけで続けられるよう、"
     "済んだこと・残り（次にやること）・待っている相手（誰の何を）・走っている裏の仕事を書く。"
     "途中の作業は、続けてよいか（人に止められた・返事待ち等）も書く。"
+    "Chrome で開いた自分のタブは tabs_close_mcp で閉じる。"
     "(2) 自分の Bash か PowerShell から1回だけ打つ（裏で走らせない）: {command}"
-    "（別のファイルに書いたなら --handoff をその絶対パス（/ 区切り）に替える）。"
-    "(3) 終了コード 0 か 3（予約済み）なら作業を足さず、済んだことを短く書いてターンを終える"
-    "（ターンが終わって入力待ちになると区切られる）。1 なら区切らずに続けてよい。"
-    "2 なら出た理由を読み、コマンドを直して1回だけ打ち直す。"
+    "（別のファイルなら --handoff を替える）。"
+    "(3) 終了コード 0 か 3（予約済み）なら作業を足さず、短く書いてターンを終える"
+    "（入力待ちになると区切られる）。1 なら区切らずに続けてよい。"
+    "2 なら理由を読んで直し、1回だけ打ち直す。"
 )
 # 既定の文が貼り付けになる長さ（sm.PASTE_THRESHOLD_CHARS 超）のときの短い形（深い cwd・長い Python のパス・
 # 裏の仕事の一文で 800 字を超えると、前置きの無い貼り付けになり頭で自動の文と見分けられないため・評価1周目の中）。
@@ -124,6 +130,7 @@ TRIGGER_TEXT = (
 TRIGGER_TEXT_SHORT = (
     "自動の区切りです。引き継ぎを書いて予約し、ターンを終えてください。"
     "(1) 会話のフォルダ直下の {handoff_file} に、済んだこと・残り・待っている相手・裏の仕事・続けてよいかを書く。"
+    "Chrome の道具でページを開いたなら tabs_close_mcp で自分のタブを閉じる。"
     "(2) Bash か PowerShell から1回だけ打つ: {command} 。"
     "(3) 終了コード 0・3 なら作業を足さず短く書いて終える（入力待ちになると区切られる）。1 なら続けてよい。2 なら理由を読み直して1回だけ打ち直す。"
 )
@@ -137,9 +144,9 @@ TRIGGER_BACKGROUND_SHORT = (
 # 引き継ぎに書かせる
 TRIGGER_BACKGROUND_TEXT = (
     "裏の仕事（Bash・Monitor・定期の仕事・サブエージェント・起床の予約）が{count}件走っているとみています。"
-    "区切っても止まらず、終わりの知らせや定期の発火・起床は区切った後の会話に届きます。"
+    "区切っても止まらず、知らせ・発火・起床は区切った後の会話に届きます。"
     "実際に走っているものを確かめ、それぞれの id（起床の予約は予定時刻）・目的・知らせが来たらすることを"
-    "（出力ファイルがあればその場所も）引き継ぎに書いてから予約してください。"
+    "（出力ファイルの場所も）引き継ぎに書いてから予約してください。"
 )
 REQUEST_TOOL = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "request_self_clear.py"
@@ -364,6 +371,9 @@ def config_from(settings):
     return {
         "mode": mode if mode in MODES else DEFAULT_MODE,
         "size_tokens": number("auto_clear_size_tokens", DEFAULT_SIZE_TOKENS, int),
+        "size_growth_tokens": number(
+            "auto_clear_size_growth_tokens", DEFAULT_SIZE_GROWTH_TOKENS, int
+        ),
         "idle_tokens": number("auto_clear_idle_tokens", DEFAULT_IDLE_TOKENS, int),
         "idle_minutes": idle_minutes,
         "min_growth_tokens": number(
@@ -381,6 +391,21 @@ def config_from(settings):
         "cache_ttl_minutes": ttl,
         "cache_deadline_minutes": deadline,
         "settle_sec": settle_sec,
+        # 区切りの対象外のプロジェクト（作業場のフォルダ名か名前・小文字）。並びでなければ空。
+        # 状態の API がこの dict を JSON で返すので、集合ではなく並べた tuple にする
+        "skip_projects": tuple(
+            sorted(
+                {
+                    n.strip().lower()
+                    for n in (
+                        settings.get("auto_clear_skip_projects")
+                        if isinstance(settings.get("auto_clear_skip_projects"), list)
+                        else []
+                    )
+                    if isinstance(n, str) and n.strip()
+                }
+            )
+        ),
         # 依頼の文と引き継ぎの名前（self_clear.text_config）
         "handoff_file": texts["handoff_file"],
         "request_text": texts["request_text"],
@@ -960,7 +985,18 @@ def idle_seconds(session, now):
     return max(0.0, now - float(updated) / 1000.0)
 
 
-def exclusions(session, kept, reserved, quota_stopped=False):
+def is_skipped_project(session, skip_projects):
+    """作業場のフォルダ名か名前が、除外の並び（小文字）に当たるか。"""
+    if not skip_projects:
+        return False
+    folder = os.path.basename(os.path.normpath(session.get("cwd") or "")).lower()
+    name = (session.get("name") or "").lower()
+    return bool(
+        (folder and folder in skip_projects) or (name and name in skip_projects)
+    )
+
+
+def exclusions(session, kept, reserved, quota_stopped=False, skip_projects=()):
     """自動の区切り・起こし直しから外す理由の一覧（空なら外さない）。
 
     裏の仕事（Bash・Monitor・セッションの Cron・サブエージェント・ScheduleWakeup の起床）が走っていることは
@@ -974,8 +1010,13 @@ def exclusions(session, kept, reserved, quota_stopped=False):
     （2026-11-02・5.31節の評価で残した低）。印は続きの依頼（人の発言として載る）が会話記録に載った時点で消え、
     その後は作業中であることと「人の最後の発言から10分は当てない」（decide）で守られる
     （続きの依頼の文が self_clear.AUTOMATED_PREFIXES で始まると10分の守りが効かなくなる。試験で固定）。
+
+    skip_projects: 設定 auto_clear_skip_projects（作業場のフォルダ名か名前・小文字の並び）。当たれば外す
+    （2026-11-21・依頼 9358567adc00: /clear の約40秒後に外のサービスのログインが切れた件の因果が分かるまで、一部の子を外す）。
     """
     reasons = []
+    if is_skipped_project(session, skip_projects):
+        reasons.append("区切りの対象外のプロジェクト")
     if quota_stopped:
         reasons.append("枠切れで止まっている（人か続きの依頼の再開待ち）")
     if (session.get("kind") or "interactive") != "interactive":
@@ -1005,6 +1046,11 @@ def _quota_stopped(session, path):
             f"[AutoClear] 枠切れの印を読めませんでした {path}: {e}", flush=True
         )
         return False
+
+
+def _man(tokens):
+    """トークン数を「6万」「5.5万」の形にする（理由の文で線を読みやすく出す）。"""
+    return f"{tokens / 10_000:g}万"
 
 
 def decide(
@@ -1057,11 +1103,24 @@ def decide(
         now - last_human >= config["human_quiet_minutes"] * 60
     )
     settle_sec = config.get("settle_sec", SETTLE_SEC)
-    if context > config["size_tokens"] and idle >= settle_sec and human_quiet:
-        return (
-            "size",
-            f"文脈 {context:,} > {config['size_tokens']:,}・最後の応答から {age_min:.1f} 分",
-        )
+    if idle >= settle_sec and human_quiet:
+        # 起点が分かる会話は「起点から size_growth_tokens を超えて伸びた」で当てる（2026-11-21・依頼 f06b029569b0
+        # 「起点から何万伸びたかで区切る形へそろえる」）。分からない会話だけ今までの絶対値 size_tokens で見る
+        growth_line = config.get("size_growth_tokens", DEFAULT_SIZE_GROWTH_TOKENS)
+        if base_context:
+            growth = context - base_context
+            if growth > growth_line:
+                return (
+                    "size",
+                    f"起点 {base_context:,} から {growth:,} 伸びて文脈 {context:,}"
+                    f"（線は伸び {_man(growth_line)}）・最後の応答から {age_min:.1f} 分",
+                )
+        elif context > config["size_tokens"]:
+            return (
+                "size",
+                f"起点不明・文脈 {context:,} > {config['size_tokens']:,}"
+                f"・最後の応答から {age_min:.1f} 分",
+            )
     # 状態が shell なら、会話記録の読み取りが取りこぼしていても裏の仕事を持っている
     waiting_on_background = background or session.get("status") == "shell"
     if (
@@ -1425,9 +1484,18 @@ class AutoClear:
             kept,
             str(session.get("pid")) in reserved_pids,
             quota_stopped=_quota_stopped(session, path),
+            skip_projects=self.config.get("skip_projects") or (),
         )
         idle = idle_seconds(session, now)
         last_response = scanned["last_response"]
+        # 人の最後の発言: 会話記録（見分けは self_clear.is_human_utterance）に、5002 の画面から人が送った文
+        # （会話記録では origin.kind=plugin で見分けられない）を足す（2026-11-16 別の役の判断）
+        last_human = scanned["last_human"]
+        screen = [
+            at for at in self_clear.screen_send_epochs(session.get("pid")) if at <= now
+        ]
+        if screen:
+            last_human = max(last_human or 0.0, max(screen))
         hit = (
             decide(
                 session,
@@ -1435,7 +1503,7 @@ class AutoClear:
                 now,
                 self.config,
                 last_response=last_response,
-                last_human=scanned["last_human"],
+                last_human=last_human,
                 base_context=scanned["base_context"],
                 background=len(scanned["running"]),
             )

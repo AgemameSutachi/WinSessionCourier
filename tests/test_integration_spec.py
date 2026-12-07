@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""外の道具（claude-session-resumer）向けの仕様の口（GET /api/integration/spec）と設定の例の試験。
+"""外の道具（起こし直しの道具）向けの仕様の口（GET /api/integration/spec）と設定の例の試験。
 
 実行方法:
     <python> -m pytest tests  （conftest.py の差し替えが効くよう pytest で）
@@ -153,6 +153,10 @@ class TestSettingsExample(unittest.TestCase):
         self.assertEqual(example["auth_token"], "")
         self.assertEqual(
             example["auto_clear_mode"], app.DEFAULT_SETTINGS["auto_clear_mode"]
+        )
+        # 例を写して黙って既定と違う動きにならないよう、claude.ai のリンクも既定にそろえる
+        self.assertEqual(
+            example["remote_control"], app.DEFAULT_SETTINGS["remote_control"]
         )
 
 

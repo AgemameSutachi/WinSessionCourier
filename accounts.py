@@ -19,7 +19,7 @@
 載っていない作業場は本家。会話の記録はアカウントの置き場ごとに分かれるので、割り当ては「移す」操作
 （会話を持ち越すなら記録を写してから起こす）でしか変えない。
 
-【写し】claude-session-resumer は trial_roles.json（役＝作業場のフォルダ名）を読んで起こす。
+【写し】起こし直しの道具は trial_roles.json（役＝作業場のフォルダ名）を読んで起こす。
 割り当てを変えるたびに、本家以外の1アカウント分を trial_roles.json の形で書き出す（設定 ``trial_roles_mirror``）。
 写しは正本ではない。正本が無い最初の1回だけ、写しの roles を読み込んで正本を作る。
 """
@@ -609,7 +609,7 @@ def effective_name(cwd, current=None):
 def pin_default(cwd, project_key=None):
     """既定（本家でない unassigned_account）で起こす作業場を、台帳に割り当てとして書いて固定する。
 
-    台帳に書かないと写し（trial_roles.json）に載らず claude-session-resumer と判断が食い違い、
+    台帳に書かないと写し（trial_roles.json）に載らず 起こし直しの道具と判断が食い違い、
     後から本家に会話の記録ができると黙って本家へ切り替わるため（2026-11-01 評価役の指摘）。
     書いたら割り当ての結果（assign の戻り）、書く必要が無ければ None。書けなければ AccountError / OSError。
     trial_roles.json の役の取り込み待ちの間は台帳を書けないので、書かずに None（起動は既定のまま通す。
@@ -940,7 +940,7 @@ def write_mirror(current, before=None):
             "path": path,
             "written": False,
             "error": "trial_roles.json が手で直されているので書き直していません。"
-            "claude-session-resumer はファイルにいま書かれている役で起こすので、"
+            "起こし直しの道具はファイルにいま書かれている役で起こすので、"
             f"台帳にだけある役 {only_ledger} は resumer からは既定のアカウントで、"
             f"ファイルにだけある役 {only_file} は resumer からは写しのアカウントで起きます（web-app とは食い違います）。"
             "ファイルにだけある役は画面か POST /api/accounts/move で台帳へ入れてから trial_roles.json を除けると、"
