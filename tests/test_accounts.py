@@ -602,6 +602,8 @@ def test_task_launcher_applies_overrides(tmp_path):
 
 def test_task_launcher_sanitizes_without_overrides(monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
+    # HOME の無い機械（GitHub の Windows の走り手）でも同じに確かめられるよう、値を決めておく
+    monkeypatch.setenv("HOME", os.path.join(os.path.abspath(os.sep), "home", "someone"))
     env = session_task_launcher.sanitized_env(None)
     assert "CLAUDE_CODE_CHILD_SESSION" not in env
     assert session_task_launcher.sanitized_env({"HOME": 3})["HOME"] == os.environ.get(

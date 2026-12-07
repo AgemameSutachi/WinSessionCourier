@@ -440,6 +440,9 @@ class TestLaunchSessionArgv(unittest.TestCase):
     def test_same_session_uses_direct_spawn(self):
         """本アプリと同じセッションを指定したら、タスクを経由しない。"""
         current = str(sm.process_win_session(os.getpid()))
+        if current not in {v for v, _ in sm.WIN_SESSION_CHOICES}:
+            # GitHub の走り手はセッション2で動く（選べる起動先は既定・0・1だけ）
+            self.skipTest(f"このプロセスのセッション {current} は起動先の選択肢に無い")
         sm.launch_session(os.getcwd(), claude_exe=sys.executable, win_session=current)
         self.assertEqual(self.captured["route"], "direct")
 

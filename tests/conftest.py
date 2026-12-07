@@ -116,12 +116,14 @@ def _registry_harm(before, after, started_at=None):
     for pid, entry in before.items():
         if pid not in after and session_manager._entry_matches(pid, entry):
             harm.append(f"生きている記録が消えた pid={pid}（{entry.get('name')}）")
-    temp_root = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
-    project = os.path.normcase(os.path.abspath(PROJECT_ROOT))
+    # realpath で揃える（GitHub の Windows の走り手は TEMP が短い名前 RUNNER~1 で、
+    # pytest の tmp_path は長い名前に解決されるため、abspath だけでは前方一致が外れる）
+    temp_root = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+    project = os.path.normcase(os.path.realpath(PROJECT_ROOT))
     for pid, entry in after.items():
         if pid in before:
             continue
-        cwd = os.path.normcase(os.path.abspath(entry.get("cwd") or "."))
+        cwd = os.path.normcase(os.path.realpath(entry.get("cwd") or "."))
         during = (
             started_at is not None
             and isinstance(entry.get("launched_at"), (int, float))
